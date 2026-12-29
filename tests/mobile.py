@@ -23,17 +23,17 @@ class QuietServer(http.server.SimpleHTTPRequestHandler):
 
 def main():
     directory = {
-        'ok': True, 'apiVersion': 4, 'user': {'name': 'Приёмка', 'role': 'OFFICE'},
+        'ok': True, 'apiVersion': 6, 'user': {'name': 'Приёмка', 'role': 'OFFICE'},
         'serverTime': '2026-01-02T12:00:00Z', 'records': [],
         'clients': [
-            {'id': 'C006', 'shortName': 'Орешек', 'name': 'СПА Орешек', 'accountType': 'WEIGHT',
+            {'id': 'C006', 'shortName': 'Орешек', 'name': 'Орешек', 'accountType': 'WEIGHT',
              'objects': [
                  {'id': 'OBJ-A', 'name': 'Самарская', 'address': 'Самарская, 165'},
                  {'id': 'OBJ-B', 'name': 'Солнечная', 'address': 'Солнечная, 20'}
              ]},
             {'id': 'C009', 'shortName': 'Владис', 'name': 'Владис', 'accountType': 'PIECE',
              'objects': [{'id': 'OBJ-C', 'name': 'Склад', 'address': 'Складская, 1'}]},
-            {'id': 'C011', 'shortName': 'Орлова', 'name': 'Орлова Юлия', 'accountType': 'WEIGHT'},
+            {'id': 'C011', 'shortName': 'Орлова', 'name': 'Орлова', 'accountType': 'WEIGHT'},
             {'id': 'C023', 'shortName': 'Обережка', 'name': 'Обережка', 'accountType': 'WEIGHT'},
         ],
         'services': [{'clientId': 'C009', 'code': 'S1', 'name': 'Фартук', 'unit': 'шт'}]
@@ -61,7 +61,7 @@ def main():
                 old_api_checks.append(action)
                 body = {'ok': False, 'error': 'Неизвестное действие'}
             else:
-                body = {'ok': True, 'apiVersion': 4}
+                body = {'ok': True, 'apiVersion': 6}
         elif action == 'status':
             body = {'ok': True, 'ops': [
                 {'id': op_id, 'status': 'APPLIED' if op_id in submitted else 'NOT_FOUND'}
@@ -110,7 +110,7 @@ def main():
         expect(search).to_have_value('Орешек · Солнечная')
         page.locator('#officeWeight').fill('8,2')
 
-        directory['clients'][0]['shortName'] = 'СПА Орешек'
+        directory['clients'][0]['name'] = 'СПА Орешек'
         page.locator('#refreshClientsBtn').click()
         expect(search).to_have_value('СПА Орешек · Солнечная')
         expect(page.locator('#officeWeight')).to_have_value('8,2')
@@ -129,19 +129,26 @@ def main():
         page.evaluate('navigator.serviceWorker.ready')
         context.set_offline(True)
         page.locator('#officeSubmit').tap()
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 1')
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 1')
         expect(search).to_have_value('')
+        assert not posts
+        page.locator('#pending').scroll_into_view_if_needed()
+        page.get_by_role('button', name='Исправить до отправки').click()
+        expect(page.locator('#officeSubmit')).to_have_text('Сохранить исправление')
+        page.locator('#officeWeight').fill('8,4')
+        page.locator('#officeSubmit').tap()
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 1')
         assert not posts
         page.reload()
         expect(search).to_be_visible()
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 1')
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 1')
         search.fill('кладская')
         expect(options.first).to_have_text('Владис')
         options.first.tap()
         pieces = page.get_by_role('spinbutton', name='Количество: Фартук')
         pieces.fill('3')
         page.locator('#officeSubmit').tap()
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 2')
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 2')
         assert not posts
 
         directory['apiVersion'] = 3
@@ -151,19 +158,21 @@ def main():
         expect(page.locator('#apiCompatibility')).to_be_visible()
         page.locator('#syncBtn').click()
         expect(page.locator('#message')).to_contain_text('Не отправлено')
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 2')
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 2')
         assert old_api_checks and not posts
-        directory['apiVersion'] = 4
+        directory['apiVersion'] = 6
         directory['clients'][0]['objects'].pop(0)
         page.locator('#syncBtn').click()
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 0')
+        expect(page.locator('#queueCount')).to_have_text('Все записи отправлены')
         assert [(o['data']['clientId'], o['data']['objectId']) for o in submitted.values()] == [
             ('C006', 'OBJ-A'), ('C009', 'OBJ-C')
         ]
         assert len({o['recordId'] for o in submitted.values()}) == 2
-        assert next(iter(submitted.values()))['data']['weight'] == 8.2
+        assert next(iter(submitted.values()))['data']['weight'] == 8.4
         assert list(submitted.values())[-1]['data']['items'] == [{'code': 'S1', 'qty': 3}]
 
+        page.locator('#today').scroll_into_view_if_needed()
+        expect(page.locator('#todaySummary')).to_be_visible()
         page.locator('#officeReport summary').click()
         page.get_by_role('button', name='Показать сводку').click()
         expect(page.locator('#reportResults')).to_contain_text('Самарская')

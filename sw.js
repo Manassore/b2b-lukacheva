@@ -1,5 +1,5 @@
-const CACHE='lukacheva-b2b-v1.3.0';
-const STATIC=['./','./index.html','./styles.css?v=1.3','./app.js?v=1.3','./manifest.webmanifest','./icon.svg','./icon-192.png','./icon-512.png'];
+const CACHE='lukacheva-b2b-v1.4.0';
+const STATIC=['./','./index.html','./styles.css?v=1.4.0','./app.js?v=1.4.0','./manifest.webmanifest','./icon.svg','./icon-192.png','./icon-512.png'];
 self.addEventListener('install',event=>{event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(STATIC)).then(()=>self.skipWaiting()));});
 self.addEventListener('activate',event=>{event.waitUntil(Promise.all([caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('lukacheva-b2b-')&&k!==CACHE).map(k=>caches.delete(k)))),self.clients.claim()]));});
 self.addEventListener('fetch',event=>{

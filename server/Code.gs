@@ -1,5 +1,5 @@
 /**
- * B2B Лукачёва — Apps Script v1.3
+ * B2B Лукачёва — Apps Script v1.3.1
  * Для существующего проекта сохраните значения CONFIG из рабочей версии.
  * ВНИМАНИЕ: токены сотрудников — секреты, никогда не записывайте их в GitHub.
  */
@@ -13,7 +13,7 @@ const CONFIG = Object.freeze({
   MAX_BAGS: 200
 });
 
-const API_VERSION = 4;
+const API_VERSION = 6;
 const T = Object.freeze({
   clients:'Клиенты', users:'Сотрудники', records:'Поступления',
   ops:'Операции', sync:'Синхронизация', config:'Настройки',
@@ -59,7 +59,6 @@ function masterClients_(){
   const missing=required.filter(k=>idx[k]<0);
   if(missing.length)throw Error('В реестре отсутствуют столбцы: '+missing.join(', '));
   const byMaster=clientIdMap_();
-  const shortColumn=headers.indexOf('Краткое название');
   const clients=[],usedMaster=new Set(),usedIds=new Set();
   for(let i=1;i<values.length;i++){
     const row=values[i],masterId=String(row[idx['Код клиента']]||'').trim();
@@ -75,14 +74,12 @@ function masterClients_(){
     if(channel==='Quick Resto'||channel==='Не учитывать')continue;
     const name=String(row[idx['Клиент']]||'').trim();
     if(!name)throw Error('Нет имени клиента: '+masterId);
-    const shortName=String(row[shortColumn]||'').trim();
-    if(shortName && shortName.split(/\s+/).length>2)throw Error('Краткое название должно содержать 1–2 слова: '+masterId);
     const method=String(row[idx['Способ расчёта']]||'').trim();
     const accountType=method==='За кг'?'WEIGHT':method==='Поштучно'?'PIECE':'UNKNOWN';
     const appId=byMaster.get(masterId)||masterId;
     if(usedIds.has(appId))throw Error('Повторяется ID приложения: '+appId);
     usedIds.add(appId);
-    clients.push({client_id:appId,master_id:masterId,display_name:name,short_name:shortName||name,collaboration,
+    clients.push({client_id:appId,master_id:masterId,display_name:name,short_name:name,collaboration,
       account_type:accountType,method,active:true});
   }
   return clients;
@@ -100,6 +97,21 @@ function clientIdMap_(){
   return byMaster;
 }
 
+// Display names always come from column "Клиент", including archived customers.
+// Historical rows keep their original snapshot; only API display values are resolved dynamically.
+function masterNames_(){
+  const sheet=SpreadsheetApp.openById(CONFIG.MASTER_ID).getSheetByName('Клиенты');
+  if(!sheet)throw Error('Не найден лист Клиенты');
+  const [head,...rows]=sheet.getDataRange().getValues(), headers=head.map(x=>String(x).trim());
+  const idCol=headers.indexOf('Код клиента'),nameCol=headers.indexOf('Клиент');
+  if(idCol<0||nameCol<0)throw Error('Нет кода или наименования клиента');
+  const aliases=clientIdMap_(), names=new Map();
+  for(const row of rows){
+    const id=String(row[idCol]||'').trim(),name=String(row[nameCol]||'').trim();
+    if(id&&name){names.set(id,name);names.set(aliases.get(id)||id,name);}
+  }
+  return names;
+}
 function masterObjects_(){
   const sheet=SpreadsheetApp.openById(CONFIG.MASTER_ID).getSheetByName('Объекты');
   if(!sheet)throw Error('Не найден лист Объекты в B2B-справочнике');
@@ -201,11 +213,17 @@ function event_(ev,user,existing){
     const c=getClient_(String(p.clientId||''));if(!c)throw Error('Клиент неактивен или отсутствует');
     if(accountType_(c)==='UNKNOWN')throw Error('Способ расчёта не уточнён в B2B-справочнике: '+c.display_name);
     r=initRecord_(id,c,'DIRECT');r.received_at=at;r.receiver_id=user.id;r.weigh_mode='BEFORE';
+    // API 5 clients must name an object when the directory has multiple active addresses.
+    // Legacy queued payloads remain readable, including those created before the objects existed.
+    if(Number(p.directoryVersion)>=5&&!p.objectId&&[...masterObjects_().values()].filter(o=>o.active&&o.masterId===c.master_id).length>1)
+      throw Error('Выберите конкретный объект клиента');
     const object=selectedObject_(c,p.objectId);
     if(object){r.object_id=object.id;r.object_name=object.name;}
-    r.account_type=accountType_(c);r.note=text_(p.note,300);r.account_date=day_(at);
+    r.account_type=accountType_(c);r.note=text_(p.note,300);r.account_date=p.accountDate?reportDate_(String(p.accountDate)):day_(at);
+    if(r.account_date>day_(now_()))throw Error('Дата поступления не может быть в будущем');
     if(r.account_type==='PIECE'){
       r._items=validateLines_(p,String(c.client_id),id,String(ev.opId),at);
+      r._items.forEach(line=>line.accountDate=r.account_date);
       r.item_count=r._items.reduce((acc,x)=>acc+x.qty,0);
       r.status='ACCEPTED_ITEMS';
     }else{
@@ -224,6 +242,12 @@ function event_(ev,user,existing){
     role_(user,'OFFICE');if(!r||!['AWAITING_WEIGH','DISCREPANCY'].includes(r.status))throw Error('Эта запись не ожидает взвешивания');
     r.weight_kg=kilos_(p.weight);r.weighed_at=at;r.weigher_id=user.id;r.account_date=day_(at);
     r.status=r.discrepancy&&!r.verified?'DISCREPANCY':'WEIGHED';
+  }else if(op==='VOID'){
+    role_(user,'OWNER');
+    if(!r||r.source!=='DIRECT'||!['WEIGHED','ACCEPTED_ITEMS'].includes(r.status))throw Error('Нет действующего поступления для отмены');
+    if(Number(p.revision)!==Number(r.revision))throw Error('Запись уже изменена, обновите историю');
+    if(!text_(p.reason,300))throw Error('Укажите причину отмены');
+    r.status='VOIDED';r.note=[r.note,'ОТМЕНЕНО: '+text_(p.reason,300)].filter(Boolean).join(' / ');
   }else if(op==='RESOLVE'){
     role_(user,'OWNER');if(!r||r.status!=='DISCREPANCY')throw Error('Нет нерешённого расхождения');
     if(!text_(p.note,300))throw Error('Нужно объяснение расхождения');r.verified=true;
@@ -234,6 +258,13 @@ function event_(ev,user,existing){
   return r;
 }
 function persistLines_(event,patch){
+  if(String(event.type||'').toUpperCase()==='VOID'){
+    const sh=tab_(T.lines),col=sheetGet_(sh,'price_status');
+    const matches=rows_(T.lines).filter(x=>String(x.obj.record_id)===String(event.recordId));
+    if(matches.length&&!col)throw Error('Нет колонки price_status');
+    for(const line of matches)sh.getRange(line.index,col,1,1).setValues([['VOIDED']]);
+    return;
+  }
   if(String(event.type||'').toUpperCase()!=='DIRECT')return;
   const existing=rows_(T.lines).map(r=>String(r.obj.line_id));const ids=new Set(existing);
   const lines=patch._items||[];
@@ -263,7 +294,7 @@ function processOne_(ev,user,index){const opId=key_(ev.opId),rid=key_(ev.recordI
   if(index.has(opId))return;
   // Сначала бизнес-проверка, затем журналируем операцию (единственный первичный источник).
   let patch;
-  try{patch=event_(ev,user,record_(rid)?.obj||null);}catch(err){
+  try{const before=record_(rid)?.obj||null;patch=event_(ev,user,before);if(String(ev.type).toUpperCase()==='VOID')ev={...ev,before};}catch(err){
     const row=writeOp_(ev,user,'REJECTED',String(err.message||err));
     index.set(opId,{index:row,obj:{result:'REJECTED',error:String(err.message||err)}});return;
   }
@@ -278,8 +309,10 @@ function repairPending_(){const jobs=rows_(T.ops).filter(x=>x.obj.result==='PEND
       if(r&&String(r.obj.last_op_id)===String(ev.opId)){
         if(String(ev.type||'').toUpperCase()==='DIRECT' && String(r.obj.account_type)==='PIECE'){
           const lines=validateLines_(ev.data||{},String(r.obj.client_id),String(ev.recordId),String(ev.opId),String(ev.at));
+          lines.forEach(line=>line.accountDate=r.obj.account_date instanceof Date?day_(r.obj.account_date):String(r.obj.account_date));
           persistLines_(ev,Object.assign({},r.obj,{_items:lines}));
         }
+        if(String(ev.type||'').toUpperCase()==='VOID')persistLines_(ev,r.obj);
         setOp_(job.index,'APPLIED','');continue;
       }
       const u=rows_(T.users).find(x=>String(x.obj.user_id)===String(job.obj.actor_id));
@@ -306,13 +339,13 @@ function doGet(e){let out;try{
     role_(u,'OFFICE');
     const from=reportDate_(p.from),to=reportDate_(p.to);
     if(from>to)throw Error('Дата начала должна быть раньше даты окончания');
-    const clients=masterClients_();
+    const names=masterNames_();
     const records=withLock_(()=>{
       const pending=new Set(rows_(T.ops).filter(row=>row.obj.result==='PENDING').map(row=>String(row.obj.op_id)));
       return rows_(T.records).map(row=>row.obj).filter(row=>!pending.has(String(row.last_op_id)));
     });
     out={ok:true,from,to,clients:summarizeReceipts_(records,from,to,
-      clientIdMap_(),new Map(clients.map(c=>[c.client_id,c.short_name])),masterObjects_())};
+      clientIdMap_(),names,masterObjects_())};
   }else if(action==='status'){
     withLock_(repairPending_);
     const ids=String(p.ids||'').split(',').filter(Boolean).slice(0,30),found=opIndex_();
@@ -331,15 +364,30 @@ function doGet(e){let out;try{
     for(const c of clients.filter(x=>x.accountType==='PIECE')){
       serviceAccess_(c.id).forEach(s=>services.push({clientId:c.id,code:s.code,name:s.name,unit:s.unit}));
     }
-    const all=rows_(T.records).map(x=>x.obj).filter(x=>x.record_id)
-      .sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at))).slice(0,120)
-      .map(r=>({id:String(r.record_id),clientId:String(r.client_id),client:String(r.client_name),
-        objectId:String(r.object_id||''),objectName:String(r.object_name||''),
-        status:String(r.status),source:String(r.source),pickupBags:Number(r.pickup_bags||0),receivedBags:Number(r.received_bags||0),
-        mode:String(r.weigh_mode),accountType:String(r.account_type||'WEIGHT'),itemsCount:Number(r.item_count||0),
-        weight:r.weight_kg===''?null:Number(r.weight_kg),
-        date:String(r.received_at||r.pickup_at),note:String(r.note||''),discrepancy:Boolean(r.discrepancy)}));
-    out={ok:true,user:u,clients,services,records:all,serverTime:now_(),clientDirectoryTime:now_(),apiVersion:API_VERSION};
+    const names=masterNames_(),aliases=clientIdMap_(),today=day_(now_());
+    const historyDate=p.historyDate?reportDate_(String(p.historyDate)):today;
+    const authors=new Map(rows_(T.users).map(row=>[String(row.obj.user_id),String(row.obj.name)]));
+    const records=withLock_(()=>{
+      const pending=new Set(rows_(T.ops).filter(row=>row.obj.result==='PENDING').map(row=>String(row.obj.op_id)));
+      return rows_(T.records).map(row=>row.obj).filter(row=>row.record_id&&!pending.has(String(row.last_op_id)));
+    });
+    const dateOf=r=>r.account_date instanceof Date?day_(r.account_date):String(r.account_date||'');
+    const seen=new Set();
+    const sorted=records.sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at)))
+      .filter(r=>{const id=String(r.record_id);if(seen.has(id))return false;seen.add(id);return true;});
+    // Keep legacy recent records plus ALL receipts for the current Samara accounting day.
+    const all=sorted.filter((r,i)=>i<120||dateOf(r)===today||dateOf(r)===historyDate)
+      .map(r=>{
+        const rawId=String(r.client_id),clientId=aliases.get(rawId)||rawId,objectId=String(r.object_id||'');
+        return {id:String(r.record_id),clientId,client:names.get(clientId)||r.client_name||rawId,
+          objectId,objectName:objects.get(objectId)?.name||String(r.object_name||''),
+          status:String(r.status),source:String(r.source),pickupBags:Number(r.pickup_bags||0),receivedBags:Number(r.received_bags||0),
+          mode:String(r.weigh_mode),accountType:String(r.account_type||'WEIGHT'),itemsCount:Number(r.item_count||0),
+          weight:r.weight_kg===''?null:Number(r.weight_kg),accountDate:dateOf(r),revision:Number(r.revision||0),author:authors.get(String(r.receiver_id))||'',
+          date:r.received_at instanceof Date?r.received_at.toISOString():String(r.received_at||r.pickup_at),
+          note:String(r.note||''),discrepancy:r.discrepancy===true||String(r.discrepancy).toUpperCase()==='TRUE'};
+      });
+    out={ok:true,user:u,clients,services,records:all,today,historyDate,clientNames:Object.fromEntries(names),objectNames:Object.fromEntries([...objects.values()].map(o=>[o.id,o.name])),serverTime:now_(),clientDirectoryTime:now_(),apiVersion:API_VERSION};
   }else out={ok:false,error:'Неизвестное действие'};
 }catch(err){out={ok:false,error:String(err.message||err)};}
   // JSONP нужен для совместимости статического PWA с Apps Script (read-only!).
