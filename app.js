@@ -8,7 +8,8 @@ const DETAIL_STORE='lukacheva-b2b-piece-details-v1', SOUND_STORE='lukacheva-b2b-
 const DB_NAME='lukacheva-b2b-offline-v1';
 let config=JSON.parse(localStorage.getItem(STORE)||'{}');
 let remote=JSON.parse(localStorage.getItem(CACHE)||'{}');
-let settingsOpen=false,syncing=false,jsonpSeq=0;let lastOfficeOpId='';let serverProbe={state:'not_checked',error:''};let lastDirectoryCheck=0,refreshInFlight=false;
+let settingsOpen=false,syncing=false,jsonpSeq=0;let lastOfficeOpId='';let serverProbe={state:'not_checked',error:''};let lastDirectoryCheck=0,lastDirectoryAttempt=0,refreshTask=null,versionCheck=null;
+let swRegistration=null,swUpdateInFlight=null,lastSWCheck=0;
 
 let messageTimer;
 let choices=[], selectedChoice=null, pickerOpen=false, highlighted=-1;
@@ -99,7 +100,7 @@ async function mutateQueue(id,transform){const db=await dbOpen();return new Prom
  });}
 function queueClaim(id){return mutateQueue(id,op=>op.localStatus==='REJECTED'?null:{...op,attempted:true});}
 function queueEdit(id,data){return mutateQueue(id,op=>op.attempted===false&&op.localStatus==='WAITING'?{...op,data,itemDetails:captureDetails(data),localError:''}:null);}
-function jsonp(action,params={}){
+function jsonp(action,params={},timeoutMs=12000){
  return new Promise((resolve,reject)=>{
   if(!validSetup())return reject(Error('Сначала настройте URL и токен'));
   const cb='b2bcb_'+(++jsonpSeq)+'_'+Math.floor(Math.random()*10000000),tag=document.createElement('script');
@@ -108,7 +109,7 @@ function jsonp(action,params={}){
   Object.entries(params).forEach(([k,v])=>u.searchParams.set(k,String(v)));
   let timer;const finish=(err,data)=>{clearTimeout(timer);delete window[cb];tag.remove();err?reject(err):resolve(data);};
   window[cb]=data=>finish(null,data);tag.onerror=()=>finish(Error('Нет связи с Google Apps Script'));
-  timer=setTimeout(()=>finish(Error('Тайм-аут ответа сервера')),12000);
+  timer=setTimeout(()=>finish(Error('Тайм-аут ответа сервера ('+Math.round(timeoutMs/1000)+' сек.)')),timeoutMs);
   tag.src=u.toString();document.head.appendChild(tag);
  });
 }
@@ -161,8 +162,9 @@ async function syncQueue(manual=false){if(syncing||changingConfig||!validSetup()
   const rest=(await queueAll()).length;
   if(sent){
     if(directSent)playSuccess();
-    try{await refreshRemote();}catch(e){/* Отправка подтверждена сервером; список можно обновить позднее. */}
     message('Успешно отправлено в Google Таблицу: '+sent+'. В очереди осталось: '+rest+(rejected?'. Ошибок: '+rejected:'')+'.',!!rest);
+    // APPLIED confirmation is independent of directory refresh.
+    refreshRemote(true).catch(()=>{});
   }else if(rest && (manual||rejected))message('Не отправлено. На телефоне сохранено: '+rest+'; серверных ошибок: '+rejected+'.',true);
  }catch(e){retryNeeded=true;message('Синхронизация: '+errorText(e),true);}
  finally{syncing=false;$('syncBtn').disabled=false;$('syncBtn').textContent='Отправить';await renderQueue();
@@ -171,20 +173,56 @@ async function syncQueue(manual=false){if(syncing||changingConfig||!validSetup()
   }else retryDelay=5000;
  }
 }
-async function refreshRemote(){
- try{
-  const identity=JSON.stringify(config);
-  const r=await jsonp('bootstrap',{historyDate:$('historyDate').value||samaraDay()});
-  if(identity!==JSON.stringify(config))throw Error('Подключение изменилось');
-  if(!r.ok)throw Error(r.error||'Ошибка доступа');
-  serverProbe={state:'live',error:'',apiVersion:r.apiVersion??null};
-  remote=r;lastDirectoryCheck=Date.now();localStorage.setItem(CACHE,JSON.stringify(r));
-  renderNetwork();renderIdentity();renderClientOptions();renderOfficeHistory();setAvailability();
- }catch(e){
-  serverProbe={state:'error',error:errorText(e)};
-  renderNetwork();setAvailability();
-  throw e;
- }
+function refreshRemote(afterExisting=false){
+  const identity=JSON.stringify(config),historyDate=$('historyDate').value||samaraDay(),key=identity+'|'+historyDate;
+  if(refreshTask){
+    if(refreshTask.key===key&&!afterExisting)return refreshTask.promise;
+    return refreshTask.promise.catch(()=>{}).then(()=>refreshRemote());
+  }
+  lastDirectoryAttempt=Date.now();
+  serverProbe={state:'checking',error:''};renderNetwork();setAvailability();
+  const promise=(async()=>{
+    try{
+      const r=await jsonp('bootstrap',{historyDate},30000);
+      if(identity!==JSON.stringify(config))throw Error('Подключение изменилось');
+      if(!r.ok)throw Error(r.error||'Ошибка доступа');
+      if(!Array.isArray(r.clients)||!Array.isArray(r.records)||!r.user)throw Error('Неполный ответ сервера');
+      if(historyDate!==($('historyDate').value||samaraDay()))return;
+      serverProbe={state:'live',error:'',apiVersion:r.apiVersion??null};
+      versionCheck={ok:true,apiVersion:r.apiVersion??null,at:Date.now()};
+      remote=r;lastDirectoryCheck=Date.now();
+      try{localStorage.setItem(CACHE,JSON.stringify(r));}catch(_){}
+      renderIdentity();renderClientOptions();
+    }catch(e){
+      if(identity===JSON.stringify(config))serverProbe={state:'error',error:errorText(e)};
+      throw e;
+    }finally{
+      refreshTask=null;renderNetwork();setAvailability();renderOfficeHistory();
+    }
+  })();
+  refreshTask={key,promise};
+  return promise;
+}
+async function checkConnection(){
+  if(!navigator.onLine){message('Нет интернета. Подключитесь к Wi-Fi.',true);return;}
+  if(changingConfig)return;
+  const btn=$('recheck');btn.disabled=true;const identity=JSON.stringify(config);
+  try{
+    const v=await jsonp('version',{},15000);
+    if(identity!==JSON.stringify(config))return;
+    if(!v.ok)throw Error(v.error||'Ошибка доступа');
+    versionCheck={ok:true,apiVersion:v.apiVersion??null,at:Date.now()};
+    renderNetwork();renderDirectoryStatus();
+    message('Сервер отвечает. API: '+(v.apiVersion??'не определена')+'. Проверяем данные…',!compatible(v));
+    try{
+      await refreshRemote();
+      message('Соединение работает. API '+(v.apiVersion??'не определена')+'. Справочник обновлён.',!compatible(v));
+    }catch(e){message('API '+(v.apiVersion??'не определена')+' отвечает, но данные не обновились: '+errorText(e),true);}
+  }catch(e){
+    if(identity!==JSON.stringify(config))return;
+    versionCheck={ok:false,error:errorText(e),at:Date.now()};
+    message('Сервер не подтвердил подключение: '+errorText(e),true);
+  }finally{btn.disabled=false;renderNetwork();renderDirectoryStatus();}
 }
 function setAvailability(){
  const setup=!validSetup()||!remote.user,office=!setup&&hasRole('OFFICE');
@@ -197,7 +235,16 @@ function setAvailability(){
  $('apiCompatibilityText').textContent=compatible()?'Нужен API 6 для прошлых дат и отмены. Обычная приёмка доступна.':'Для приёмки нужен сервер API 4 или новее. Проверьте подключение.';
 }
 function renderIdentity(){const u=remote.user;$('identity').textContent=u?u.name+' · '+u.role:'Не настроено';}
-function renderNetwork(){$('network').textContent=!navigator.onLine?'Офлайн':serverProbe.state==='live'?'Подключено':'Проверка связи';}
+function networkLabel(online,configured,probe,version){
+  if(!online)return 'Офлайн';
+  if(!configured)return 'Не настроено';
+  if(probe.state==='checking')return 'Проверка связи';
+  if(version?.ok===false)return 'Ошибка подключения';
+  if(probe.state==='live')return 'Подключено';
+  if(probe.state==='error')return version?.ok&&Date.now()-version.at<60000?'Данные не обновились':'Ошибка связи';
+  return 'Связь не проверена';
+}
+function renderNetwork(){$('network').textContent=networkLabel(navigator.onLine,validSetup(),serverProbe,versionCheck);}
 function captureDraftItems(){
   for(const input of document.querySelectorAll('#officeItems input[data-service]')){
     draftItems.set(input.dataset.service,input.value);
@@ -302,20 +349,23 @@ function renderDirectoryStatus(){
   const el=$('clientDirectoryStatus');if(!el)return;
   const stamp=remote.clientDirectoryTime||remote.serverTime;
   const n=(remote.clients||[]).length;
-  if(serverProbe.state==='live'){
+  if(serverProbe.state==='live'&&navigator.onLine){
     el.textContent='Клиентов: '+n+' · обновлено '+localDate(stamp)+' · источник: B2B-справочник';
   }else{
     el.textContent=(n?'Клиентов в сохранённом справочнике: '+n:'Клиентский справочник пока не загружен')+
-      (stamp?' · данные от '+localDate(stamp):'')+' · текущая проверка недоступна';
+      (stamp?' · данные от '+localDate(stamp):'')+
+      (!navigator.onLine?' · офлайн':serverProbe.state==='checking'?' · обновляем…':serverProbe.error?' · '+serverProbe.error:' · актуальность не проверена');
   }
+  $('connectionDetails').textContent=versionCheck?
+    (versionCheck.ok?'Последний ответ API: '+(versionCheck.apiVersion??'не определён')+' · '+localDate(versionCheck.at):
+    'Ошибка проверки API: '+versionCheck.error+' · '+localDate(versionCheck.at)):
+    'API ещё не проверен при этом запуске.';
 }
 async function refreshOnReturn(){
-  if(refreshInFlight||changingConfig||!validSetup()||!navigator.onLine||document.hidden)return;
-  if(Date.now()-lastDirectoryCheck<12000)return;
-  refreshInFlight=true;
+  if(refreshTask||changingConfig||!validSetup()||!navigator.onLine||document.hidden)return;
+  if(Date.now()-Math.max(lastDirectoryCheck,lastDirectoryAttempt)<15000)return;
   try{await refreshRemote();}
-  catch(e){message('Не удалось обновить клиентов. Используется последний сохранённый список: '+errorText(e),true);}
-  finally{refreshInFlight=false;}
+  catch(e){/* Persistent diagnostic in settings, without replacing an operation confirmation. */}
 }
 function clientById(id){return(remote.clients||[]).find(c=>c.id===id);}
 function accountType(c){return c?.accountType==='PIECE'?'PIECE':c?.accountType==='WEIGHT'?'WEIGHT':'UNKNOWN';}
@@ -450,7 +500,7 @@ function renderOfficeHistory(){
  const items=list.reduce((sum,r)=>sum+Number(r.itemsCount||0),0);
  $('todaySummary').textContent='Подтверждено: '+list.length+' · '+weight.toLocaleString('ru-RU')+' кг · '+items+' изд.';
  $('todayPending').textContent='Ожидают или требуют проверки на этом телефоне: '+pending.length;
- $('todayFresh').textContent=serverProbe.state==='live'?(advanced()&&remote.historyDate===today?'Данные обновлены '+localDate(remote.serverTime):'Показаны загруженные записи; полнота за выбранный день не гарантирована.'):'Последние сохранённые данные; актуальность сервера не подтверждена.';
+ $('todayFresh').textContent=serverProbe.state==='live'&&navigator.onLine?(advanced()&&remote.historyDate===today?'Данные обновлены '+localDate(remote.serverTime):'Показаны загруженные записи; полнота за выбранный день не гарантирована.'):'Последние сохранённые данные; актуальность сервера не подтверждена.';
  const entries=[...list.map(r=>({date:r.date,r,local:false}))].sort((a,b)=>String(b.date).localeCompare(String(a.date)));
  if(!entries.length)el.append(selectText('div','За выбранную дату поступлений пока нет.'));
  for(const entry of entries){
@@ -542,6 +592,48 @@ function reportVolume(volume){
   return localized.format(volume.weightKg)+' кг · '+localized.format(volume.items)+' изд. · '+volume.receipts+' пост.';
 }
 
+function hasUnsavedDraft(){
+  captureDraftItems();
+  return savingOffice||changingConfig||!!editingOfficeOpId||!!selectedChoice||
+    !!$('officeClient').value.trim()||!!$('officeWeight').value.trim()||!!$('officeNote').value.trim()||
+    Number($('officeBags').value||1)!==1||$('receiptDate').value!==samaraDay()||
+    [...draftItems.values()].some(v=>Number(v)>0);
+}
+function checkAppUpdate(force=false){
+  if(!navigator.onLine||!swRegistration)return Promise.resolve();
+  if(swUpdateInFlight)return swUpdateInFlight;
+  if(!force&&Date.now()-lastSWCheck<60000)return Promise.resolve();
+  lastSWCheck=Date.now();
+  swUpdateInFlight=swRegistration.update().finally(()=>{swUpdateInFlight=null;});
+  if(!force)swUpdateInFlight.catch(()=>{});
+  return swUpdateInFlight;
+}
+function initAppUpdates(){
+  $('updateApp').addEventListener('click',async()=>{
+    if(!navigator.onLine){message('Для обновления приложения нужен интернет.',true);return;}
+    if(hasUnsavedDraft()||syncing){message('Сначала завершите ввод и дождитесь окончания отправки.',true);return;}
+    const btn=$('updateApp');btn.disabled=true;
+    try{
+      await checkAppUpdate(true);
+      if(hasUnsavedDraft()||syncing){message('Завершите текущую операцию, затем повторите обновление.',true);return;}
+      const u=new URL(location.href);u.searchParams.set('refresh',Date.now().toString());location.replace(u.href);
+    }catch(e){message('Обновление не удалось: '+errorText(e),true);}
+    finally{btn.disabled=false;}
+  });
+  if(!('serviceWorker' in navigator))return;
+  let hadController=!!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange',()=>{
+    if(hadController){
+      $('appUpdateNotice').hidden=false;
+      $('appUpdateNotice').textContent='Доступно обновление. Завершите ввод и нажмите «Обновить приложение» в настройках.';
+    }
+    hadController=true;
+  });
+  navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(reg=>{
+    swRegistration=reg;checkAppUpdate();
+  }).catch(e=>{$('appUpdateNotice').hidden=false;$('appUpdateNotice').textContent='Не удалось включить офлайн-запуск: '+errorText(e);});
+}
+
 async function init(){
  $('receiptDate').value=samaraDay();$('receiptDate').max=samaraDay();$('historyDate').value=samaraDay();$('historyDate').max=samaraDay();
  $('soundEnabled').checked=soundEnabled;
@@ -549,24 +641,24 @@ async function init(){
  $('gear').addEventListener('click',()=>{settingsOpen=!settingsOpen;setAvailability();if(settingsOpen)$('settings').scrollIntoView({block:'start'});});
  $('closeSettings').addEventListener('click',()=>{settingsOpen=false;setAvailability();});
  $('historyDate').addEventListener('change',()=>{renderOfficeHistory();if(navigator.onLine)refreshRemote().catch(e=>message(errorText(e),true));});
- if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(e=>message('Не удалось включить офлайн-запуск: '+errorText(e),true));
+ initAppUpdates();
  $('endpoint').value=config.endpoint||'';$('token').value=config.token||'';
  $('saveSetup').addEventListener('click',async()=>{
-  if(syncing||savingOffice||editingOfficeOpId||refreshInFlight||changingConfig){message('Дождитесь окончания текущей операции.',true);return;}
+  if(syncing||savingOffice||editingOfficeOpId||refreshTask||changingConfig||$('recheck').disabled){message('Дождитесь окончания текущей операции.',true);return;}
   changingConfig=true;updateOfficeSubmit();clearTimeout(retryTimer);
-  const old={...config},oldRemote=remote,oldProbe=serverProbe;
+  const old={...config},oldRemote=remote,oldProbe=serverProbe,oldVersion=versionCheck;
   try{const next={endpoint:$('endpoint').value.trim(),token:$('token').value.trim()};
    if((next.endpoint!==old.endpoint||next.token!==old.token)&&(await queueAll()).length)throw Error('Сначала отправьте или разберите все записи очереди. Нельзя сменить владельца очереди.');
-   config=next;if(!validSetup())throw Error('Неверный адрес /exec или короткий токен.');
+   config=next;versionCheck=null;if(!validSetup())throw Error('Неверный адрес /exec или короткий токен.');
    await refreshRemote();localStorage.setItem(STORE,JSON.stringify(config));if(navigator.storage?.persist)await navigator.storage.persist();
    message('Подключено. Справочник загружен.');switchTab(hasRole('OFFICE')?'office':'pending');
-  }catch(e){config=old;remote=oldRemote;serverProbe=oldProbe;localStorage.setItem(CACHE,JSON.stringify(remote));renderIdentity();renderClientOptions();setAvailability();message('Не удалось сменить подключение: '+errorText(e),true);}
+  }catch(e){config=old;remote=oldRemote;serverProbe=oldProbe;versionCheck=oldVersion;renderNetwork();localStorage.setItem(CACHE,JSON.stringify(remote));renderIdentity();renderClientOptions();setAvailability();message('Не удалось сменить подключение: '+errorText(e),true);}
   finally{changingConfig=false;updateOfficeSubmit();if(navigator.onLine)syncQueue();}
  });
  $('syncBtn').addEventListener('click',()=>{unlockSound();syncQueue(true);});$('refreshBtn').addEventListener('click',async()=>{try{await refreshRemote();message('Справочник и очередь обновлены.');}catch(e){message(errorText(e),true);}});
  $('refreshClientsBtn').addEventListener('click',async()=>{const btn=$('refreshClientsBtn');btn.disabled=true;try{await refreshRemote();message('Список клиентов обновлён: '+(remote.clients||[]).length+'.');}catch(e){message('Обновить клиентов не удалось: '+errorText(e),true);}finally{btn.disabled=false;}});
- $('recheck').addEventListener('click',async()=>{try{await refreshRemote();message('Соединение работает. Версия API: '+(remote.apiVersion??'не определена'));}catch(e){message(errorText(e),true);}});
- $('apiRetry').addEventListener('click',async()=>{const btn=$('apiRetry');btn.disabled=true;try{await refreshRemote();if(advanced()){message('Сервер API 6 подтверждён. Все функции доступны.');}else if(compatible()){message('Обычная приёмка доступна, для прошлых дат и отмены нужен API 6.',true);}else{message('Сервер вернул устаревшую версию API: '+(remote.apiVersion??'не определена')+'. Проверьте развёртывание Apps Script.',true);}}catch(e){message('Не удалось проверить сервер: '+errorText(e),true);}finally{btn.disabled=false;}});
+ $('recheck').addEventListener('click',checkConnection);
+ $('apiRetry').addEventListener('click',async()=>{const btn=$('apiRetry');btn.disabled=true;try{await refreshRemote();if(advanced()){message('Сервер API 6 подтверждён. Приёмка, прошлые даты и отмена доступны.');}else if(compatible()){message('Обычная приёмка доступна, для прошлых дат и отмены нужен API 6.',true);}else{message('Сервер вернул устаревшую версию API: '+(remote.apiVersion??'не определена')+'. Проверьте развёртывание Apps Script.',true);}}catch(e){message('Не удалось проверить сервер: '+errorText(e),true);}finally{btn.disabled=false;}});
  $('showSetup').addEventListener('click',()=>{$('setup').hidden=false;message('Перед заменой токена дождитесь нулевой очереди.',true);});
  
  bindPicker();bindReport();
@@ -575,15 +667,15 @@ async function init(){
  $('cancelEdit').addEventListener('click',()=>{resetOfficeForm();message('Исправление отменено. Исходная запись сохранена.');if(navigator.onLine)syncQueue();});
  $('todayRefresh').addEventListener('click',async()=>{try{await refreshRemote();await renderQueue();}catch(e){message(errorText(e),true);}});
  setInterval(()=>{if(!document.hidden){renderOfficeHistory();if(navigator.onLine&&Date.now()-lastDirectoryCheck>60000)refreshOnReturn();}},60000);
- window.addEventListener('online',()=>{renderNetwork();refreshOnReturn().finally(()=>syncQueue());});
- window.addEventListener('offline',()=>{renderNetwork();renderDirectoryStatus();});
- document.addEventListener('visibilitychange',()=>{if(!document.hidden){refreshOnReturn();if(navigator.onLine)syncQueue();}});
+ window.addEventListener('online',()=>{renderNetwork();refreshOnReturn();syncQueue();checkAppUpdate();});
+ window.addEventListener('offline',()=>{renderNetwork();renderDirectoryStatus();renderOfficeHistory();});
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden){refreshOnReturn();checkAppUpdate();if(navigator.onLine)syncQueue();}});
  window.addEventListener('pageshow',()=>{refreshOnReturn();});
- window.addEventListener('focus',()=>{refreshOnReturn();});
+ window.addEventListener('focus',()=>{refreshOnReturn();checkAppUpdate();});
  renderNetwork();renderIdentity();renderClientOptions();buildForms();setAvailability();await renderQueue();
  if(validSetup()&&navigator.onLine){
-  try{await refreshRemote();if(navigator.onLine)syncQueue();}
-  catch(e){message('Работаем с сохранённым справочником. Проверка связи: '+errorText(e),true);}
+  syncQueue();refreshRemote().catch(e=>{if(!lastOfficeOpId)message('Работаем с сохранённым справочником. '+errorText(e),true);});
+  
  }
 }
 init().catch(e=>message('Ошибка запуска: '+errorText(e),true));

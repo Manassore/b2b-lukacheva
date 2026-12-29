@@ -8,7 +8,7 @@
   <meta name="description" content="Учёт B2B-поступлений белья на Лукачёва с офлайн-очередью">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="styles.css?v=1.4.3">
+  <link rel="stylesheet" href="styles.css?v=1.4.4">
   <title>B2B · Лукачёва</title>
 </head>
 <body>
@@ -16,6 +16,7 @@
   <div class="syncbar"><span id="queueCount" role="status">Проверка отправки…</span><button type="button" id="syncBtn" class="outline" hidden>Повторить отправку</button></div>
   <main>
     <div id="message" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+    <div id="appUpdateNotice" class="notice" role="status" hidden></div>
     <section id="setup" class="panel" hidden>
       <h1>Настройка телефона</h1>
       <p>Один раз подключитесь к Wi-Fi, введите адрес Google Apps Script и персональный токен сотрудника.</p>
@@ -79,8 +80,10 @@
     </section>
     <section id="settings" class="panel view" hidden>
       <div class="headrow"><h1>Настройки</h1><button id="closeSettings" class="outline small" type="button">Закрыть</button></div><p class="muted" id="settingsUser"></p>
-      <p class="muted">Версия приложения: 1.4.3</p>
+      <p class="muted">Версия приложения: 1.4.4</p>
       <p id="clientDirectoryStatus" class="muted" role="status" aria-live="polite">Справочник: загрузка...</p>
+      <p id="connectionDetails" class="muted" role="status"></p>
+      <button type="button" class="outline" id="updateApp">Обновить приложение</button>
       <button type="button" class="outline" id="refreshClientsBtn">Обновить список клиентов</button>
       <p>Непереданные записи остаются в памяти этого телефона. Не очищайте данные браузера и не удаляйте приложение, пока очередь не станет нулевой.</p>
       <label class="sound-setting"><input type="checkbox" id="soundEnabled"> Звук подтверждённой отправки</label><button type="button" id="recheck" class="outline">Проверить подключение</button>
@@ -89,6 +92,6 @@
     </section>
   </main>
   <footer id="footer">Первый запуск требует интернета. Затем приёмку можно выполнять офлайн.</footer>
-  <script src="app.js?v=1.4.3" defer></script>
+  <script src="app.js?v=1.4.4" defer></script>
 </body>
 </html>
