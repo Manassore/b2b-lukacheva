@@ -4,15 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
-  <meta name="theme-color" content="#184a58">
+  <meta name="theme-color" content="#111827">
   <meta name="description" content="Учёт B2B-поступлений белья на Лукачёва с офлайн-очередью">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="styles.css?v=1.4.1">
+  <link rel="stylesheet" href="styles.css?v=1.4.2">
   <title>B2B · Лукачёва</title>
 </head>
 <body>
-  <header class="top"><div class="brand"><strong>B2B · Лукачёва</strong><small>Приёмка B2B · Лукачёва, 6 · v1.4.1</small></div><div class="connect"><span id="network">Проверка…</span><small id="identity">Не настроено</small></div><button id="gear" type="button" class="gear" aria-label="Настройки" title="Настройки">⚙</button></header>
+  <header class="top"><div class="brand"><strong>B2B Приёмка</strong><small>Лукачёва, 6 · v1.4.2</small></div><div class="connect"><span id="network">Проверка…</span><small id="identity">Не настроено</small></div><button id="gear" type="button" class="gear" aria-label="Настройки" title="Настройки">⚙</button></header>
   <div class="syncbar"><span id="queueCount" role="status">Проверка отправки…</span><button type="button" id="syncBtn" class="outline" hidden>Повторить отправку</button></div>
   <main>
     <div id="message" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
@@ -29,7 +29,7 @@
     <section id="office" class="panel view" hidden>
       <div class="headrow"><h1>Приёмка в офисе</h1><button type="button" class="outline small" id="refreshClientsBtn">Обновить список</button></div>
       <p id="clientDirectoryStatus" class="muted" role="status" aria-live="polite">Справочник: загрузка...</p>
-      <div id="apiCompatibility" class="notice warn" hidden><span id="apiCompatibilityText">Сервер не подтвердил совместимость с приложением 1.4.1.</span><button id="apiRetry" class="outline small" type="button" style="display:block;margin-top:10px">Проверить сервер</button></div>
+      <div id="apiCompatibility" class="notice warn" hidden><span id="apiCompatibilityText">Сервер не подтвердил совместимость с приложением 1.4.2.</span><button id="apiRetry" class="outline small" type="button" style="display:block;margin-top:10px">Проверить сервер</button></div>
       <form id="officeForm">
         <label for="receiptDate">Дата поступления</label><input id="receiptDate" type="date" required>
         <label for="officeClient">Клиент или объект</label>
@@ -87,6 +87,6 @@
     </section>
   </main>
   <footer id="footer">Первый запуск требует интернета. Затем приёмку можно выполнять офлайн.</footer>
-  <script src="app.js?v=1.4.1" defer></script>
+  <script src="app.js?v=1.4.2" defer></script>
 </body>
 </html>
