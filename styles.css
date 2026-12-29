@@ -126,3 +126,8 @@ textarea{min-height:64px;font-size:15px;resize:vertical}
 footer{font-size:11px;color:var(--muted);text-align:center;padding:15px}
 @media(max-width:390px){.top{padding:12px;gap:9px}.brand strong{font-size:18px}.connect{font-size:11px}.panel{padding:13px}.headrow h1{font-size:19px}#receiptDate,#historyDate{font-size:21px}#receiptDate::-webkit-datetime-edit,#historyDate::-webkit-datetime-edit{font-size:21px}}
 @media(max-width:330px){.itemcontrols{gap:3px}.itemcontrols input{width:48px}.itembutton{width:34px}.headrow .small{max-width:108px;white-space:normal}}
+
+/* 1.4.3 — clearest working form; technical directory details are in settings. */
+#office .headrow h1{font-size:29px;font-weight:780;line-height:1.2;letter-spacing:-.6px;margin-bottom:7px}
+#officeForm>label[for="receiptDate"],#officeForm>label[for="officeClient"]{font-size:18px;font-weight:750;color:var(--ink);margin-top:16px;margin-bottom:8px}
+#settings #refreshClientsBtn{margin:0 0 10px;display:block;min-height:44px}
