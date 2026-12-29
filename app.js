@@ -3,7 +3,8 @@
 const $=id=>document.getElementById(id);
 const STORE='lukacheva-b2b-settings-v1';
 const CACHE='lukacheva-b2b-remote-v1';
-const API_VERSION=6, MIN_API=4;
+const API_VERSION=6, MIN_API=4, DETAIL_API=7;
+const DETAIL_STORE='lukacheva-b2b-piece-details-v1', SOUND_STORE='lukacheva-b2b-sound-v1';
 const DB_NAME='lukacheva-b2b-offline-v1';
 let config=JSON.parse(localStorage.getItem(STORE)||'{}');
 let remote=JSON.parse(localStorage.getItem(CACHE)||'{}');
@@ -13,6 +14,8 @@ let messageTimer;
 let choices=[], selectedChoice=null, pickerOpen=false, highlighted=-1;
 let draftClientId='', draftItems=new Map(), savingOffice=false, editingOfficeOpId='', changingConfig=false;
 let retryTimer, retryDelay=5000, queuedView=[];
+let audioContext=null, soundEnabled=localStorage.getItem(SOUND_STORE)!=='off', openDetails=new Set(), detailRequests=new Map();
+let detailCache={};try{detailCache=JSON.parse(localStorage.getItem(DETAIL_STORE)||'{}')||{};}catch(_){}
 
 function compatible(data=remote){return Number(data.apiVersion||0)>=MIN_API;}
 function advanced(data=remote){return Number(data.apiVersion||0)>=API_VERSION;}
@@ -43,6 +46,24 @@ function matchingChoices(list,query){
   return prefix.concat(partial);
 }
 function sameChoice(a,b){return a.clientId===b.clientId&&a.objectId===b.objectId;}
+function recentChoices(list,records,queue,limit=5){
+ const events=[...records.filter(r=>r.source==='DIRECT'&&['WEIGHED','ACCEPTED_ITEMS'].includes(r.status)).map(r=>({clientId:r.clientId,objectId:r.objectId||'',at:r.date})),...queue.filter(r=>r.type==='DIRECT'&&r.localStatus!=='REJECTED').map(r=>({clientId:r.data.clientId,objectId:r.data.objectId||'',at:r.at}))].sort((a,b)=>String(b.at).localeCompare(String(a.at)));
+ const recent=[];for(const ev of events){const candidate=list.find(c=>sameChoice(c,ev));if(candidate&&!recent.some(c=>sameChoice(c,candidate)))recent.push(candidate);if(recent.length>=limit)break;}return recent;
+}
+function pickerChoices(query){const matches=matchingChoices(choices,query);if(normalizeSearch(query))return matches;const recent=recentChoices(choices,remote.records||[],queuedView);return [...recent,...matches.filter(c=>!recent.some(r=>sameChoice(r,c)))];}
+function unlockSound(){if(!soundEnabled)return;try{const C=window.AudioContext||window.webkitAudioContext;if(!C)return;audioContext||=(new C());if(audioContext.state==='suspended')audioContext.resume().catch(()=>{});}catch(_){} }
+function playSuccess(){if(!soundEnabled||!audioContext||audioContext.state!=='running'||document.hidden)return;try{const osc=audioContext.createOscillator(),gain=audioContext.createGain(),t=audioContext.currentTime;osc.type='sine';osc.frequency.value=880;gain.gain.setValueAtTime(0,t);gain.gain.linearRampToValueAtTime(.12,t+.012);gain.gain.exponentialRampToValueAtTime(.001,t+.16);osc.connect(gain);gain.connect(audioContext.destination);osc.start(t);osc.stop(t+.18);}catch(_){} }
+function detailKey(id){return (config.endpoint||'')+'|'+id;}
+function cachedDetails(id){return detailCache[detailKey(id)]?.items||null;}
+function saveDetails(id,items){if(!Array.isArray(items)||!items.length)return;detailCache[detailKey(id)]={items,updated:Date.now()};const keys=Object.keys(detailCache).sort((a,b)=>detailCache[b].updated-detailCache[a].updated);for(const k of keys.slice(300))delete detailCache[k];try{localStorage.setItem(DETAIL_STORE,JSON.stringify(detailCache));}catch(_){} }
+function captureDetails(data){return (data.items||[]).map(i=>{const svc=(remote.services||[]).find(s=>s.clientId===data.clientId&&s.code===i.code);return {code:i.code,name:svc?.name||i.code,qty:i.qty,unit:svc?.unit||'шт'};});}
+function pieceSignature(items){return Array.isArray(items)&&items.length?items.map(i=>String(i.code)+':'+Number(i.qty)).sort().join('|'):'';}
+function findPossibleDuplicate(data,records,queue,now=Date.now(),exclude=''){
+ const byId=new Map();for(const r of records){if(r.source==='DIRECT'&&['WEIGHED','ACCEPTED_ITEMS'].includes(r.status))byId.set(r.id,{id:r.id,clientId:r.clientId,objectId:r.objectId||'',accountDate:r.accountDate||samaraDay(r.date),at:r.date,bags:r.receivedBags,weight:r.weight,items:r.items||null,itemsCount:r.itemsCount,status:'Отправлено'});}
+ for(const q of queue){if(q.type==='DIRECT'&&q.localStatus!=='REJECTED'&&!byId.has(q.recordId))byId.set(q.recordId,{id:q.recordId,...q.data,accountDate:q.data.accountDate||samaraDay(q.at),at:q.at,itemsCount:q.data.items?.reduce((s,i)=>s+Number(i.qty),0),status:'Ожидает отправки'});}
+ const candidates=[...byId.values()].filter(r=>r.id!==exclude&&r.clientId===data.clientId&&(r.objectId||'')===(data.objectId||'')&&r.accountDate===data.accountDate&&now-new Date(r.at).getTime()>=-60000&&now-new Date(r.at).getTime()<=300000);
+ return candidates.sort((a,b)=>String(b.at).localeCompare(String(a.at))).find(r=>data.items?.length?(pieceSignature(r.items)?pieceSignature(r.items)===pieceSignature(data.items):Number(r.itemsCount)===data.items.reduce((s,i)=>s+Number(i.qty),0)):!r.items?.length&&Number(r.weight)===Number(data.weight)&&Number(r.bags)===Number(data.bags))||null;
+}
 
 function message(s,warning=false){
   const el=$('message');clearTimeout(messageTimer);el.textContent=s;el.className='notice'+(warning?' warn':'');el.hidden=false;
@@ -77,7 +98,7 @@ async function mutateQueue(id,transform){const db=await dbOpen();return new Prom
  tx.oncomplete=()=>{db.close();resolve(result);};tx.onerror=tx.onabort=()=>{db.close();reject(tx.error||Error('Не удалось изменить запись'));};
  });}
 function queueClaim(id){return mutateQueue(id,op=>op.localStatus==='REJECTED'?null:{...op,attempted:true});}
-function queueEdit(id,data){return mutateQueue(id,op=>op.attempted===false&&op.localStatus==='WAITING'?{...op,data,localError:''}:null);}
+function queueEdit(id,data){return mutateQueue(id,op=>op.attempted===false&&op.localStatus==='WAITING'?{...op,data,itemDetails:captureDetails(data),localError:''}:null);}
 function jsonp(action,params={}){
  return new Promise((resolve,reject)=>{
   if(!validSetup())return reject(Error('Сначала настройте URL и токен'));
@@ -106,7 +127,7 @@ function scheduleRetry(wait){clearTimeout(retryTimer);if(!navigator.onLine||docu
  retryTimer=setTimeout(()=>syncQueue(),wait);}
 async function syncQueue(manual=false){if(syncing||changingConfig||!validSetup()||(!manual&&!navigator.onLine))return;
  clearTimeout(retryTimer);
- syncing=true;$('syncBtn').disabled=true;$('syncBtn').textContent='Отправка…';let sent=0;let rejected=0;let retryNeeded=false;
+ syncing=true;$('syncBtn').disabled=true;$('syncBtn').textContent='Отправка…';let sent=0;let rejected=0;let retryNeeded=false;let directSent=false;
  try{
   const all=await queueAll();let checkedVersion=null;
   if(!all.length){if(manual)message('Очередь пуста — отправлять нечего.');return;}
@@ -126,7 +147,7 @@ async function syncQueue(manual=false){if(syncing||changingConfig||!validSetup()
     op=await queueClaim(op.opId);if(!op)continue;
     await postOpaque(op);const r=await ack(op.opId);
     if(r.status==='APPLIED'){
-      rememberConfirmed(op);await queueDelete(op.opId);sent++;
+      rememberConfirmed(op);await queueDelete(op.opId);sent++;if(op.type==='DIRECT')directSent=true;
       if(op.opId===lastOfficeOpId)officeStatus('Отправлено в Google Таблицу. Операция подтверждена сервером.');
       if(op.type==='VOID')message('Отмена подтверждена. Теперь можно внести правильное поступление.');
     }
@@ -139,6 +160,7 @@ async function syncQueue(manual=false){if(syncing||changingConfig||!validSetup()
   }
   const rest=(await queueAll()).length;
   if(sent){
+    if(directSent)playSuccess();
     try{await refreshRemote();}catch(e){/* Отправка подтверждена сервером; список можно обновить позднее. */}
     message('Успешно отправлено в Google Таблицу: '+sent+'. В очереди осталось: '+rest+(rejected?'. Ошибок: '+rejected:'')+'.',!!rest);
   }else if(rest && (manual||rejected))message('Не отправлено. На телефоне сохранено: '+rest+'; серверных ошибок: '+rejected+'.',true);
@@ -199,13 +221,16 @@ function renderClientOptions(){
 }
 function renderPicker(){
   const input=$('officeClient'),list=$('officeClientOptions');
-  const matches=pickerOpen?matchingChoices(choices,selectedChoice?'':input.value):[];
+  const query=selectedChoice?'':input.value;
+  const matches=pickerOpen?pickerChoices(query):[];
+  const recentCount=pickerOpen&&!normalizeSearch(query)?recentChoices(choices,remote.records||[],queuedView).length:0;
   list.replaceChildren();
   input.removeAttribute('aria-activedescendant');
   input.setAttribute('aria-expanded',String(pickerOpen&&matches.length>0));
   list.hidden=!matches.length;
   $('officeClientEmpty').hidden=!pickerOpen||!!matches.length;
   for(const [index,choice] of matches.entries()){
+    if(recentCount&&(index===0||index===recentCount)){const heading=selectText('div',index===0?'Недавние':'Остальные клиенты');heading.className='picker-heading';heading.setAttribute('role','presentation');list.append(heading);}
     const option=button(choice.label,()=>pickChoice(choice));
     option.id='client-option-'+index;
     option.className='client-option';
@@ -258,7 +283,7 @@ function bindPicker(){
     if(event.key==='Enter'&&!pickerOpen)return;
     event.preventDefault();
     if(!pickerOpen)open();
-    const matches=matchingChoices(choices,selectedChoice?'':input.value);
+    const matches=pickerChoices(selectedChoice?'':input.value);
     if(!matches.length)return;
     if(event.key==='Enter'){
       if(highlighted>=0)pickChoice(matches[highlighted]);
@@ -386,7 +411,7 @@ async function editLocalReceipt(id){
  $('cancelEdit').hidden=false;$('officeSubmit').textContent='Сохранить исправление';message('Исправляете запись, которая ни разу не отправлялась.');
 }
 async function submitLocal(type,data,recordId){
- const op={opId:nowId(),recordId:recordId||nowId(),type,at:new Date().toISOString(),data,localStatus:'WAITING',localError:'',attempted:false,author:remote.user?.name||''};
+ const op={opId:nowId(),recordId:recordId||nowId(),type,at:new Date().toISOString(),data,itemDetails:type==='DIRECT'?captureDetails(data):[],localStatus:'WAITING',localError:'',attempted:false,author:remote.user?.name||''};
  await queueAdd(op);await renderQueue();message('Сохранено на телефоне. Ожидает отправки в Google Таблицу.');
  return op;
 }
@@ -395,6 +420,7 @@ function rememberConfirmed(op){
  if(op.type==='VOID'){remote.records=(remote.records||[]).map(r=>r.id===op.recordId?{...r,status:'VOIDED'}:r);try{localStorage.setItem(CACHE,JSON.stringify(remote));}catch(_){}return;}
  if(op.type!=='DIRECT')return;
  const d=op.data,c=clientById(d.clientId);
+ if(d.items?.length)saveDetails(op.recordId,op.itemDetails?.length?op.itemDetails:captureDetails(d));
  const r={id:op.recordId,clientId:d.clientId,client:c?clientName(c):d.clientName||d.clientId,
  objectId:d.objectId||'',objectName:d.objectName||'',source:'DIRECT',status:d.items?.length?'ACCEPTED_ITEMS':'WEIGHED',
  accountType:d.items?.length?'PIECE':'WEIGHT',receivedBags:d.bags,weight:d.weight,itemsCount:d.items?.reduce((sum,i)=>sum+Number(i.qty),0),
@@ -402,6 +428,18 @@ function rememberConfirmed(op){
  remote.records=[r,...(remote.records||[]).filter(x=>x.id!==r.id)];
  try{localStorage.setItem(CACHE,JSON.stringify(remote));}catch(_){}
 }
+function paintItemDetails(el,items,total){el.replaceChildren();if(!items?.length){el.append(selectText('p','Состав не найден. Проверьте запись в журнале.'));return;}
+ const list=document.createElement('ul');list.className='piece-breakdown';for(const item of items)list.append(selectText('li',item.name+' — '+item.qty+' '+(item.unit||'шт')));el.append(list);
+ if(Number(total)!==items.reduce((s,i)=>s+Number(i.qty),0))el.append(selectText('p','Внимание: сумма позиций отличается от общего количества.'));
+}
+function renderItemDetails(r){const details=document.createElement('details');details.className='piece-details';details.open=openDetails.has(r.id);const summary=selectText('summary','Состав поступления');const contents=selectText('div','');contents.className='piece-content';details.append(summary,contents);
+ const show=async()=>{const cached=cachedDetails(r.id);if(cached)paintItemDetails(contents,cached,r.itemsCount);else contents.textContent='Загрузка состава…';
+ if(Number(remote.apiVersion||0)<DETAIL_API||!navigator.onLine){if(!cached)contents.textContent=Number(remote.apiVersion||0)<DETAIL_API?'Состав старых записей и других телефонов появится после обновления сервера.':'Состав недоступен без связи.';return;}
+ const key=detailKey(r.id);let request=detailRequests.get(key);if(!request){request=jsonp('receiptItems',{recordId:r.id}).finally(()=>detailRequests.delete(key));detailRequests.set(key,request);}
+ try{const response=await request;if(!response.ok)throw Error(response.error||'Состав недоступен');if(key!==detailKey(r.id))return;saveDetails(r.id,response.items);paintItemDetails(contents,response.items,r.itemsCount);}
+ catch(e){if(!cached)contents.textContent='Не удалось получить состав: '+errorText(e);}
+ };
+ details.addEventListener('toggle',()=>{if(details.open){openDetails.add(r.id);show();}else openDetails.delete(r.id);});if(details.open)show();return details;}
 function renderOfficeHistory(){
  const today=$('historyDate').value||samaraDay(),seen=new Set();
  const list=(remote.records||[]).filter(r=>r.source==='DIRECT'&&['WEIGHED','ACCEPTED_ITEMS'].includes(r.status)&&
@@ -424,6 +462,7 @@ function renderOfficeHistory(){
   const volume=r.accountType==='PIECE'?r.itemsCount+' изд.':(r.receivedBags||0)+' меш. · '+(r.weight||0)+' кг';
   row.append(selectText('span',volume+' · '+localDate(r.date)+(r.author?' · '+r.author:'')+' · Отправлено'));
   row.lastChild.className='meta';
+  if(r.accountType==='PIECE')row.append(renderItemDetails(r));
   if(role()==='OWNER'&&advanced()&&Number(r.revision)>0&&!queuedView.some(x=>x.type==='VOID'&&x.recordId===r.id))row.append(button('Отменить ошибочную запись',()=>voidReceipt(r)));
   el.append(row);
  }
@@ -442,7 +481,7 @@ function buildForms(){
  $('officeForm').addEventListener('submit',async e=>{
   e.preventDefault();
   if($('officeSubmit').disabled)return;
-  savingOffice=true;updateOfficeSubmit();
+  unlockSound();savingOffice=true;updateOfficeSubmit();
   try{
    if(!hasRole('OFFICE'))throw Error('Нет доступа к приёмке');
    const choice=selectedChoice,c=choice&&clientById(choice.clientId);
@@ -454,6 +493,10 @@ function buildForms(){
    if(accountType(c)==='PIECE'){data.items=collectItems();}
    else {data.bags=num($('officeBags').value,'мешки',1,200,false);data.weight=num($('officeWeight').value,'вес',.1,1000,true);}
    if(choice.objectId)data.objectName=choice.objectName;
+   const local=await queueAll(),current=local.find(q=>q.opId===editingOfficeOpId);
+   const records=(remote.records||[]).map(r=>({...r,items:cachedDetails(r.id)||r.items}));
+   const duplicate=findPossibleDuplicate(data,records,local,Date.now(),current?.recordId||'');
+   if(duplicate&&!confirm('Возможное повторное поступление: '+choice.label+' — '+localDate(duplicate.at)+' ('+duplicate.status+'). Данные совпадают'+(data.items?.length&&!duplicate.items?.length?' по общему количеству':'')+'. Это новое поступление?'))return;
    const op=editingOfficeOpId?await queueEdit(editingOfficeOpId,data):await submitLocal('DIRECT',data);
    if(!op)throw Error('Запись уже могла быть отправлена. Изменения не сохранены. Обратитесь к руководителю.');
    lastOfficeOpId=op.opId;
@@ -501,6 +544,8 @@ function reportVolume(volume){
 
 async function init(){
  $('receiptDate').value=samaraDay();$('receiptDate').max=samaraDay();$('historyDate').value=samaraDay();$('historyDate').max=samaraDay();
+ $('soundEnabled').checked=soundEnabled;
+ $('soundEnabled').addEventListener('change',()=>{soundEnabled=$('soundEnabled').checked;try{localStorage.setItem(SOUND_STORE,soundEnabled?'on':'off');}catch(_){}if(soundEnabled){unlockSound();}});
  $('gear').addEventListener('click',()=>{settingsOpen=!settingsOpen;setAvailability();if(settingsOpen)$('settings').scrollIntoView({block:'start'});});
  $('closeSettings').addEventListener('click',()=>{settingsOpen=false;setAvailability();});
  $('historyDate').addEventListener('change',()=>{renderOfficeHistory();if(navigator.onLine)refreshRemote().catch(e=>message(errorText(e),true));});
@@ -518,7 +563,7 @@ async function init(){
   }catch(e){config=old;remote=oldRemote;serverProbe=oldProbe;localStorage.setItem(CACHE,JSON.stringify(remote));renderIdentity();renderClientOptions();setAvailability();message('Не удалось сменить подключение: '+errorText(e),true);}
   finally{changingConfig=false;updateOfficeSubmit();if(navigator.onLine)syncQueue();}
  });
- $('syncBtn').addEventListener('click',()=>syncQueue(true));$('refreshBtn').addEventListener('click',async()=>{try{await refreshRemote();message('Справочник и очередь обновлены.');}catch(e){message(errorText(e),true);}});
+ $('syncBtn').addEventListener('click',()=>{unlockSound();syncQueue(true);});$('refreshBtn').addEventListener('click',async()=>{try{await refreshRemote();message('Справочник и очередь обновлены.');}catch(e){message(errorText(e),true);}});
  $('refreshClientsBtn').addEventListener('click',async()=>{const btn=$('refreshClientsBtn');btn.disabled=true;try{await refreshRemote();message('Список клиентов обновлён: '+(remote.clients||[]).length+'.');}catch(e){message('Обновить клиентов не удалось: '+errorText(e),true);}finally{btn.disabled=false;}});
  $('recheck').addEventListener('click',async()=>{try{await refreshRemote();message('Соединение работает. Версия API: '+(remote.apiVersion??'не определена'));}catch(e){message(errorText(e),true);}});
  $('apiRetry').addEventListener('click',async()=>{const btn=$('apiRetry');btn.disabled=true;try{await refreshRemote();if(advanced()){message('Сервер API 6 подтверждён. Все функции доступны.');}else if(compatible()){message('Обычная приёмка доступна, для прошлых дат и отмены нужен API 6.',true);}else{message('Сервер вернул устаревшую версию API: '+(remote.apiVersion??'не определена')+'. Проверьте развёртывание Apps Script.',true);}}catch(e){message('Не удалось проверить сервер: '+errorText(e),true);}finally{btn.disabled=false;}});

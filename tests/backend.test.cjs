@@ -108,13 +108,13 @@ function op(yearDay, properties = {}) {
 test('bootstrap retains legacy IDs; excludes Quick Resto, contract service and inactive clients', () => {
   const app = fixture();
   const result = app.get('bootstrap');
-  assert.equal(result.apiVersion, 6);
+  assert.equal(result.apiVersion, 7);
   assert.deepEqual(result.clients.map(c => c.id).sort(), ['C006', 'C009', 'M014']);
   const client = result.clients.find(c => c.id === 'C006');
   assert.equal(client.shortName, 'СПА Орешек');
   assert.equal(client.name, 'СПА Орешек');
   assert.deepEqual(client.objects.map(o => o.id), ['OBJ-A', 'OBJ-B']);
-  assert.deepEqual(app.get('version'), { ok: true, apiVersion: 6 });
+  assert.deepEqual(app.get('version'), { ok: true, apiVersion: 7 });
 });
 
 test('separate receipts, idempotent retries, Samara dates, legacy rows and totals', () => {
@@ -240,4 +240,17 @@ test('backdated receipt retains entry time, piece date and owner cancellation wi
 test('invalid or future accounting date is rejected',()=>{
  const app=fixture();
  assert.deepEqual(app.post(op('08',{accountDate:'2026-02-30'}),op('08',{accountDate:'2099-01-01'})),['REJECTED','REJECTED']);
+});
+
+test('receiptItems returns actual piece names, quantities and units, not prices; owner cancellation excludes details',()=>{
+ const app=fixture();const receipt=op('08',{clientId:'C009',objectId:'OBJ-C',items:[{code:'S1',qty:4}]});
+ assert.deepEqual(app.post(receipt),['APPLIED']);
+ const result=app.get('receiptItems',{recordId:receipt.recordId});
+ assert.equal(result.ok,true);
+ assert.deepEqual(result.items,[{code:'S1',name:'Фартук',qty:4,unit:'шт'}]);
+ assert.equal(app.get('receiptItems',{recordId:receipt.recordId},token+'courier').ok,false);
+ assert.equal(app.get('receiptItems',{recordId:'missing'}).ok,false);
+ const cancel={opId:crypto.randomUUID(),recordId:receipt.recordId,type:'VOID',at:receipt.at,data:{reason:'Wrong receipt',revision:1}};
+ assert.deepEqual(app.postAs(token+'owner',cancel),['APPLIED']);
+ assert.equal(app.get('receiptItems',{recordId:receipt.recordId}).ok,false);
 });
