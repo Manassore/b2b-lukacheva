@@ -13,7 +13,7 @@ const CONFIG = Object.freeze({
   MAX_BAGS: 200
 });
 
-const API_VERSION = 6;
+const API_VERSION = 7;
 const T = Object.freeze({
   clients:'Клиенты', users:'Сотрудники', records:'Поступления',
   ops:'Операции', sync:'Синхронизация', config:'Настройки',
@@ -335,6 +335,22 @@ function doGet(e){let out;try{
   if(action==='version'){
     recordSchema_();
     out={ok:true,apiVersion:API_VERSION};
+  }else if(action==='receiptItems'){
+    role_(u,'OFFICE');
+    const id=String(p.recordId||'').trim();if(!id||id.length>80)throw Error('Некорректный ID поступления');
+    out=withLock_(()=>{
+      const record=record_(id)?.obj;
+      if(!record||record.source!=='DIRECT'||record.account_type!=='PIECE'||record.status!=='ACCEPTED_ITEMS')throw Error('Нет действующего поштучного поступления');
+      const op=opIndex_().get(String(record.last_op_id));if(op&&op.obj.result!=='APPLIED')throw Error('Поступление ещё не подтверждено');
+      const seen=new Set(),items=[];
+      for(const row of rows_(T.lines)){
+        const line=row.obj;if(String(line.record_id)!==id||String(line.price_status)==='VOIDED')continue;
+        const code=String(line.service_code||''),lineId=String(line.line_id||''),qty=Number(line.quantity);
+        if(!code||!lineId||seen.has(lineId)||!Number.isInteger(qty)||qty<1)continue;
+        seen.add(lineId);items.push({code,name:String(line.service_name||code),qty,unit:String(line.unit||'шт')});
+      }
+      return {ok:true,recordId:id,items};
+    });
   }else if(action==='summary'){
     role_(u,'OFFICE');
     const from=reportDate_(p.from),to=reportDate_(p.to);
