@@ -1,13 +1,13 @@
 {
   "name": "B2B Приёмка — Лукачёва",
   "short_name": "B2B Лукачёва",
-  "description": "Учёт мешков и веса с офлайн-очередью для курьера и офиса",
+  "description": "Учёт B2B-поступлений белья с автоматической отправкой",
   "id": "./",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#f4f7f8",
-  "theme_color": "#184a58",
+  "background_color": "#111827",
+  "theme_color": "#111827",
   "icons": [
     {
       "src": "icon-192.png",
