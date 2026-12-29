@@ -3,7 +3,7 @@
 const $=id=>document.getElementById(id);
 const STORE='lukacheva-b2b-settings-v1';
 const CACHE='lukacheva-b2b-remote-v1';
-const API_VERSION=4;
+const API_VERSION=5;
 const DB_NAME='lukacheva-b2b-offline-v1';
 let config=JSON.parse(localStorage.getItem(STORE)||'{}');
 let remote=JSON.parse(localStorage.getItem(CACHE)||'{}');
@@ -11,10 +11,12 @@ let activeTab='office',syncing=false,jsonpSeq=0;let lastOfficeOpId='';let server
 
 let messageTimer;
 let choices=[], selectedChoice=null, pickerOpen=false, highlighted=-1;
-let draftClientId='', draftItems=new Map(), savingOffice=false;
+let draftClientId='', draftItems=new Map(), savingOffice=false, editingOfficeOpId='', changingConfig=false;
+let retryTimer, retryDelay=5000, queuedView=[];
 
 function compatible(data=remote){return Number(data.apiVersion||0)>=API_VERSION;}
-function clientName(client){return client.shortName||client.name;}
+function clientName(client){return client.name||client.shortName;}
+function samaraDay(value=new Date()){const d=new Date(value);return Number.isFinite(d.getTime())?new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Samara',year:'numeric',month:'2-digit',day:'2-digit'}).format(d):'';}
 function buildChoices(clients){
   return clients.flatMap(client=>{
     const objects=client.objects||[];
@@ -67,6 +69,14 @@ async function queueAll(){const db=await dbOpen();return new Promise((resolve,re
 async function queueAdd(op){await dbRun('readwrite',st=>st.put(op));}
 async function queueDelete(id){await dbRun('readwrite',st=>st.delete(id));}
 async function queueMark(op,status,error){const updated={...op,localStatus:status,localError:error||''};await queueAdd(updated);}
+// Atomic compare/update: an operation may only be edited while provably never transmitted.
+async function mutateQueue(id,transform){const db=await dbOpen();return new Promise((resolve,reject)=>{
+ const tx=db.transaction('queue','readwrite'),st=tx.objectStore('queue'),req=st.get(id);let result=null;
+ req.onsuccess=()=>{try{const current=req.result;if(current){result=transform(current);if(result)st.put(result);}}catch(e){tx.abort();reject(e);}};
+ tx.oncomplete=()=>{db.close();resolve(result);};tx.onerror=tx.onabort=()=>{db.close();reject(tx.error||Error('Не удалось изменить запись'));};
+ });}
+function queueClaim(id){return mutateQueue(id,op=>op.localStatus==='REJECTED'?null:{...op,attempted:true});}
+function queueEdit(id,data){return mutateQueue(id,op=>op.attempted===false&&op.localStatus==='WAITING'?{...op,data,localError:''}:null);}
 function jsonp(action,params={}){
  return new Promise((resolve,reject)=>{
   if(!validSetup())return reject(Error('Сначала настройте URL и токен'));
@@ -81,7 +91,8 @@ function jsonp(action,params={}){
  });
 }
 async function postOpaque(op){const payload=JSON.stringify({token:config.token,ops:[{opId:op.opId,recordId:op.recordId,type:op.type,at:op.at,data:op.data}]});
- await fetch(config.endpoint,{method:'POST',mode:'no-cors',body:new URLSearchParams({payload}),headers:{'Content-Type':'application/x-www-form-urlencoded'}});
+ const ctl=new AbortController(),timeout=setTimeout(()=>ctl.abort(),20000);
+ try{await fetch(config.endpoint,{method:'POST',mode:'no-cors',body:new URLSearchParams({payload}),headers:{'Content-Type':'application/x-www-form-urlencoded'},signal:ctl.signal});}finally{clearTimeout(timeout);}
 }
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function ack(id){for(let i=0;i<3;i++){
@@ -90,50 +101,61 @@ async function ack(id){for(let i=0;i<3;i++){
   if(item&&['APPLIED','REJECTED','ERROR'].includes(item.status))return item;
   await delay(1200);
  }return {id,status:'NOT_FOUND'};}
-async function syncQueue(manual=false){if(syncing||!validSetup())return;
- syncing=true;$('syncBtn').disabled=true;$('syncBtn').textContent='Отправка…';let sent=0;let rejected=0;
+function scheduleRetry(wait){clearTimeout(retryTimer);if(!navigator.onLine||document.hidden||changingConfig)return;
+ retryTimer=setTimeout(()=>syncQueue(),wait);}
+async function syncQueue(manual=false){if(syncing||changingConfig||!validSetup()||(!manual&&!navigator.onLine))return;
+ clearTimeout(retryTimer);
+ syncing=true;$('syncBtn').disabled=true;$('syncBtn').textContent='Отправка…';let sent=0;let rejected=0;let retryNeeded=false;
  try{
   const all=await queueAll();let checkedVersion=false;
   if(!all.length){if(manual)message('Очередь пуста — отправлять нечего.');return;}
-  for(const op of all){
-   if(op.localStatus==='REJECTED')continue;
+  for(let op of all){
+   if(op.localStatus==='REJECTED'||op.opId===editingOfficeOpId)continue;
    try{
     // Даже если POST ответил opaque, операция НЕ считается отправленной без status=APPLIED.
-    if(Object.hasOwn(op.data,'objectId')&&!checkedVersion){
+    if(!checkedVersion){
       const version=await jsonp('version');
-      if(!version.ok||!compatible(version))throw Error(version.error||'Для отправки нужен сервер 1.3');
+      if(!version.ok||!compatible(version))throw Error(version.error||'Для отправки нужен сервер API 5');
       checkedVersion=true;
     }
+    if(op.opId===editingOfficeOpId)continue;
+    op=await queueClaim(op.opId);if(!op)continue;
     await postOpaque(op);const r=await ack(op.opId);
     if(r.status==='APPLIED'){
-      await queueDelete(op.opId);sent++;
+      rememberConfirmed(op);await queueDelete(op.opId);sent++;
       if(op.opId===lastOfficeOpId)officeStatus('Отправлено в Google Таблицу. Операция подтверждена сервером.');
     }
     else if(r.status==='REJECTED'||r.status==='ERROR'){
       rejected++;await queueMark(op,'REJECTED',r.error||'Ошибка обработки на сервере');
       if(op.opId===lastOfficeOpId)officeStatus('Ошибка отправки: '+(r.error||'Сервер отклонил запись'),true);
     }
-    else{await queueMark(op,'WAITING','Сервер пока не подтвердил операцию');break;}
-   }catch(e){await queueMark(op,'WAITING',errorText(e));break;}
+    else{await queueMark(op,'WAITING','Сервер пока не подтвердил операцию');retryNeeded=true;break;}
+   }catch(e){if(op?.attempted)await queueMark(op,'WAITING',errorText(e));retryNeeded=true;break;}
   }
   const rest=(await queueAll()).length;
   if(sent){
     try{await refreshRemote();}catch(e){/* Отправка подтверждена сервером; список можно обновить позднее. */}
     message('Успешно отправлено в Google Таблицу: '+sent+'. В очереди осталось: '+rest+(rejected?'. Ошибок: '+rejected:'')+'.',!!rest);
   }else if(rest && (manual||rejected))message('Не отправлено. На телефоне сохранено: '+rest+'; серверных ошибок: '+rejected+'.',true);
- }catch(e){message('Синхронизация: '+errorText(e),true);}
- finally{syncing=false;$('syncBtn').disabled=false;$('syncBtn').textContent='Отправить';await renderQueue();}
+ }catch(e){retryNeeded=true;message('Синхронизация: '+errorText(e),true);}
+ finally{syncing=false;$('syncBtn').disabled=false;$('syncBtn').textContent='Отправить';await renderQueue();
+  if(queuedView.some(x=>x.localStatus!=='REJECTED'&&x.opId!==editingOfficeOpId)){
+    retryDelay=retryNeeded?Math.min(retryDelay*2,60000):5000;scheduleRetry(retryDelay);
+  }else retryDelay=5000;
+ }
 }
 async function refreshRemote(){
  try{
+  const identity=JSON.stringify(config);
   const r=await jsonp('bootstrap');
+  if(identity!==JSON.stringify(config))throw Error('Подключение изменилось');
   if(!r.ok)throw Error(r.error||'Ошибка доступа');
   serverProbe={state:'live',error:'',apiVersion:r.apiVersion??null};
   remote=r;lastDirectoryCheck=Date.now();localStorage.setItem(CACHE,JSON.stringify(r));
-  renderIdentity();renderClientOptions();renderOfficeHistory();setAvailability();
+  renderNetwork();renderIdentity();renderClientOptions();renderOfficeHistory();setAvailability();
  }catch(e){
   serverProbe={state:'error',error:errorText(e)};
-  setAvailability();
+  renderNetwork();setAvailability();
   throw e;
  }
 }
@@ -148,17 +170,18 @@ function setAvailability(){const setup=!validSetup()||!remote.user;
  $('apiCompatibility').hidden=setup||ready;
  if(!ready){
    const detail=serverProbe.state==='live'
-    ? 'Сервер ответил, но не передал apiVersion=4 (получено: '+(serverProbe.apiVersion??'не определена')+'). Обычно это старое развёртывание /exec.'
+    ? 'Сервер ответил, но не передал apiVersion=5 (получено: '+(serverProbe.apiVersion??'не определена')+'). Обычно это старое развёртывание /exec.'
     : serverProbe.state==='error'
     ? 'Не удалось получить свежий ответ сервера: '+serverProbe.error+'. Показаны данные, сохранённые на телефоне.'
     : 'Пока используется сохранённый справочник; свежая версия сервера ещё не проверена.';
    $('apiCompatibilityText').textContent=detail+' Нажмите «Проверить сервер».';
  }
  const oBtn=document.querySelector('[data-tab="office"]');oBtn.disabled=!hasRole('OFFICE');
- if(!setup && activeTab==='office'&&!hasRole('OFFICE'))switchTab('pending');
+ document.querySelector('[data-tab="today"]').disabled=!hasRole('OFFICE');
+ if(!setup && ['office','today'].includes(activeTab)&&!hasRole('OFFICE'))switchTab('pending');
 }
 function renderIdentity(){const u=remote.user;$('identity').textContent=u?u.name+' · '+u.role:'Не настроено';}
-function renderNetwork(){$('network').textContent=navigator.onLine?'Связь может быть доступна':'Офлайн';}
+function renderNetwork(){$('network').textContent=!navigator.onLine?'Офлайн':serverProbe.state==='live'?'Подключено':'Проверка связи';}
 function captureDraftItems(){
   for(const input of document.querySelectorAll('#officeItems input[data-service]')){
     draftItems.set(input.dataset.service,input.value);
@@ -217,7 +240,8 @@ function pickChoice(choice){
   $('officeClient').value=choice.label;
   closePicker();
   renderOfficeFields();
-  $('officeClient').blur();
+  if(accountType(clientById(choice.clientId))==='WEIGHT')$('officeWeight').focus();
+  else $('officeClient').blur();
 }
 function bindPicker(){
   const input=$('officeClient');
@@ -267,7 +291,7 @@ function renderDirectoryStatus(){
   }
 }
 async function refreshOnReturn(){
-  if(refreshInFlight||!validSetup()||!navigator.onLine||document.hidden)return;
+  if(refreshInFlight||changingConfig||!validSetup()||!navigator.onLine||document.hidden)return;
   if(Date.now()-lastDirectoryCheck<12000)return;
   refreshInFlight=true;
   try{await refreshRemote();}
@@ -278,7 +302,7 @@ function clientById(id){return(remote.clients||[]).find(c=>c.id===id);}
 function accountType(c){return c?.accountType==='PIECE'?'PIECE':c?.accountType==='WEIGHT'?'WEIGHT':'UNKNOWN';}
 function updateOfficeSubmit(){
   const client=selectedChoice&&clientById(selectedChoice.clientId);
-  $('officeSubmit').disabled=savingOffice||!hasRole('OFFICE')||!compatible()||accountType(client)==='UNKNOWN';
+  $('officeSubmit').disabled=savingOffice||changingConfig||!hasRole('OFFICE')||!compatible()||accountType(client)==='UNKNOWN';
 }
 function renderOfficeFields(){
   const c=selectedChoice&&clientById(selectedChoice.clientId),mode=accountType(c),piece=mode==='PIECE',unknown=!!c&&mode==='UNKNOWN';
@@ -318,47 +342,94 @@ function collectItems(){
   return items;
 }
 function resetOfficeForm(){
-  selectedChoice=null;draftClientId='';draftItems.clear();
+  selectedChoice=null;draftClientId='';draftItems.clear();editingOfficeOpId='';$('cancelEdit').hidden=true;$('officeSubmit').textContent='Сохранить поступление';$('noteDetails').open=false;
   $('officeForm').reset();
   $('officeClient').value='';
   closePicker();
   renderOfficeFields();
 }
-function switchTab(tab){activeTab=tab;setAvailability();if(tab==='pending')renderQueue();}
+function switchTab(tab){activeTab=tab;setAvailability();if(['pending','today'].includes(tab))renderQueue();if(tab==='today')refreshOnReturn();}
 function selectText(p,s){const el=document.createElement(p);el.textContent=s;return el;}
 function button(text,fun){const b=document.createElement('button');b.className='outline small';b.textContent=text;b.type='button';b.addEventListener('click',fun);return b;}
-async function renderQueue(){let list=[];try{list=await queueAll();}catch(e){message('Нет доступа к локальному хранилищу. Офлайн-приёмка невозможна: '+errorText(e),true);}
- $('queueCount').textContent='Очередь: '+list.length;const el=$('localQueue');el.replaceChildren();
- if(!list.length){el.append(selectText('div','Все операции на этом телефоне подтверждены сервером.'));return;}
- for(const r of list){const card=document.createElement('div');card.className='record';const client=clientById(r.data.clientId);
-  const object=client?.objects?.find(o=>o.id===r.data.objectId);
-  const label=(client?clientName(client):r.data.clientId)||r.recordId;
-  card.append(selectText('strong',label+(r.data.objectId?' · '+(object?.name||r.data.objectName||r.data.objectId):'')));
-  const qty=r.data.items?.length? r.data.items.map(i=>i.qty).reduce((a,b)=>a+b,0)+' изд.':(r.data.bags||'')+' меш.';
-  const data=r.type+' · '+qty+' · '+localDate(r.at);
-  card.append(selectText('span',data));card.lastChild.className='meta';
-  const state=r.localStatus==='REJECTED'?'Ошибка: '+r.localError:'Сохранено на телефоне. '+(r.localError||'Ожидает подтверждения сервера.');
-  card.append(selectText('span',state));
-  card.lastChild.className=r.localStatus==='REJECTED'?'error':'meta';
-  if(r.localStatus==='REJECTED')card.append(button('Удалить после проверки',async()=>{
-   if(confirm('Запись отклонена сервером. Удалить её только с телефона?')){await queueDelete(r.opId);await renderQueue();}
-  }));el.append(card);
- }
+function operationLabel(r){
+ const c=clientById(r.data.clientId),obj=c?.objects?.find(o=>o.id===r.data.objectId);
+ return (c?clientName(c):remote.clientNames?.[r.data.clientId]||r.data.clientName||r.data.clientId)+(r.data.objectId?' · '+(obj?.name||remote.objectNames?.[r.data.objectId]||r.data.objectName||r.data.objectId):'');
 }
-async function submitLocal(type,data,recordId){const op={opId:nowId(),recordId:recordId||nowId(),type,at:new Date().toISOString(),data,localStatus:'WAITING',localError:''};
+function operationVolume(r){
+ return r.data.items?.length?r.data.items.reduce((sum,i)=>sum+Number(i.qty),0)+' изд.':(r.data.bags||0)+' меш. · '+(r.data.weight??'—')+' кг';
+}
+function queueCard(r){
+ const card=selectText('div','');card.className='record';
+ card.append(selectText('strong',operationLabel(r)),selectText('span',operationVolume(r)+' · '+localDate(r.at)));
+ card.lastChild.className='meta';
+ const rejected=r.localStatus==='REJECTED';
+ card.append(selectText('span',rejected?'Требуется проверка: '+r.localError:'Сохранено на телефоне. '+(r.localError||'Ожидает отправки.')));
+ card.lastChild.className=rejected?'error':'meta';
+ if(r.attempted===false&&!rejected&&r.type==='DIRECT'&&hasRole('OFFICE'))card.append(button('Исправить до отправки',()=>editLocalReceipt(r.opId)));
+ return card;
+}
+async function renderQueue(){
+ let list;try{list=await queueAll();}catch(e){message('Нет доступа к локальному хранилищу. Не закрывайте приложение: '+errorText(e),true);$('queueCount').textContent='Очередь недоступна';return;}
+ queuedView=list;
+ const errors=list.filter(r=>r.localStatus==='REJECTED').length;
+ $('queueCount').textContent='Очередь: '+list.length+(errors?' · ошибок: '+errors:'');
+ const el=$('localQueue');el.replaceChildren();
+ if(!list.length)el.append(selectText('div','Все операции на этом телефоне подтверждены сервером.'));
+ for(const r of list)el.append(queueCard(r));
+ renderOfficeHistory();
+}
+async function editLocalReceipt(id){
+ if(savingOffice||syncing||editingOfficeOpId){message('Дождитесь окончания операции.',true);return;}
+ const r=(await queueAll()).find(x=>x.opId===id);
+ if(!r||r.attempted!==false||r.localStatus!=='WAITING'){message('Операция уже могла быть отправлена. Обратитесь к руководителю.',true);return;}
+ const choice=choices.find(x=>x.clientId===r.data.clientId&&x.objectId===(r.data.objectId||''));
+ if(!choice){message('Клиент или объект больше недоступен. Обратитесь к руководителю.',true);return;}
+ if((r.data.items?.length>0)!==(accountType(clientById(choice.clientId))==='PIECE')){message('Способ учёта изменился. Обратитесь к руководителю.',true);return;}
+ resetOfficeForm();editingOfficeOpId=id;switchTab('office');pickChoice(choice);
+ $('officeBags').value=r.data.bags||1;$('officeWeight').value=r.data.weight??'';$('officeNote').value=r.data.note||'';
+ $('noteDetails').open=!!r.data.note;
+ draftItems=new Map((r.data.items||[]).map(i=>[i.code,String(i.qty)]));renderOfficeFields();
+ $('cancelEdit').hidden=false;$('officeSubmit').textContent='Сохранить исправление';message('Исправляете запись, которая ни разу не отправлялась.');
+}
+async function submitLocal(type,data,recordId){
+ const op={opId:nowId(),recordId:recordId||nowId(),type,at:new Date().toISOString(),data,localStatus:'WAITING',localError:'',attempted:false,author:remote.user?.name||''};
  await queueAdd(op);await renderQueue();message('Сохранено на телефоне. Ожидает отправки в Google Таблицу.');
  return op;
 }
+function rememberConfirmed(op){
+ // Keep the confirmed receipt visible when the acknowledgement arrives but bootstrap is temporarily unavailable.
+ if(op.type!=='DIRECT')return;
+ const d=op.data,c=clientById(d.clientId);
+ const r={id:op.recordId,clientId:d.clientId,client:c?clientName(c):d.clientName||d.clientId,
+ objectId:d.objectId||'',objectName:d.objectName||'',source:'DIRECT',status:d.items?.length?'ACCEPTED_ITEMS':'WEIGHED',
+ accountType:d.items?.length?'PIECE':'WEIGHT',receivedBags:d.bags,weight:d.weight,itemsCount:d.items?.reduce((sum,i)=>sum+Number(i.qty),0),
+ date:op.at,accountDate:samaraDay(op.at),author:op.author||remote.user?.name||''};
+ remote.records=[r,...(remote.records||[]).filter(x=>x.id!==r.id)];
+ try{localStorage.setItem(CACHE,JSON.stringify(remote));}catch(_){}
+}
 function renderOfficeHistory(){
-  const list=(remote.records||[]).filter(r=>r.source==='DIRECT'&&['WEIGHED','ACCEPTED_ITEMS'].includes(r.status)).slice(0,7);
-  const el=$('officeHistory');el.replaceChildren();
-  if(!list.length){el.append(selectText('div','Сохранённых поступлений пока нет.'));return;}
-  for(const r of list){const row=document.createElement('div');row.className='record historyrow';
-    const client=clientById(r.clientId);
-    row.append(selectText('strong',(client?clientName(client):r.client)+(r.objectName?' · '+r.objectName:'')));
-    const text=r.accountType==='PIECE'?r.itemsCount+' изд.':(r.receivedBags||0)+' меш. · '+(r.weight||0)+' кг';
-    row.append(selectText('span',text+' · '+localDate(r.date)));row.lastChild.className='meta';el.append(row);
-  }
+ const today=samaraDay(),seen=new Set();
+ const list=(remote.records||[]).filter(r=>r.source==='DIRECT'&&['WEIGHED','ACCEPTED_ITEMS'].includes(r.status)&&
+  (r.accountDate||(r.date?samaraDay(r.date):''))===today&&!seen.has(r.id)&&seen.add(r.id));
+ const pending=queuedView.filter(r=>r.type==='DIRECT'&&samaraDay(r.at)===today&&!seen.has(r.recordId));
+ const el=$('officeHistory');el.replaceChildren();
+ const weight=list.reduce((sum,r)=>sum+Math.round(Number(r.weight||0)*10),0)/10;
+ const items=list.reduce((sum,r)=>sum+Number(r.itemsCount||0),0);
+ $('todaySummary').textContent='Подтверждено: '+list.length+' · '+weight.toLocaleString('ru-RU')+' кг · '+items+' изд.';
+ $('todayPending').textContent='Ожидают или требуют проверки на этом телефоне: '+pending.length;
+ $('todayFresh').textContent=serverProbe.state==='live'?'Данные обновлены '+localDate(remote.serverTime):'Последние сохранённые данные; актуальность сервера не подтверждена.';
+ const entries=[...list.map(r=>({date:r.date,r,local:false})),...pending.map(r=>({date:r.at,r,local:true}))].sort((a,b)=>String(b.date).localeCompare(String(a.date)));
+ if(!entries.length)el.append(selectText('div','Сегодня поступлений пока нет.'));
+ for(const entry of entries){
+  const r=entry.r;
+  if(entry.local){el.append(queueCard(r));continue;}
+  const row=selectText('div','');row.className='record historyrow';
+  const client=clientById(r.clientId),object=client?.objects?.find(o=>o.id===r.objectId);
+  row.append(selectText('strong',(client?clientName(client):r.client)+((object?.name||r.objectName)?' · '+(object?.name||r.objectName):'')));
+  const volume=r.accountType==='PIECE'?r.itemsCount+' изд.':(r.receivedBags||0)+' меш. · '+(r.weight||0)+' кг';
+  row.append(selectText('span',volume+' · '+localDate(r.date)+(r.author?' · '+r.author:'')+' · Отправлено'));
+  row.lastChild.className='meta';el.append(row);
+ }
 }
 function buildForms(){
  $('officeForm').addEventListener('submit',async e=>{
@@ -370,14 +441,16 @@ function buildForms(){
    const choice=selectedChoice,c=choice&&clientById(choice.clientId);
    if(!c)throw Error('Выберите клиента');
    if(accountType(c)==='UNKNOWN')throw Error('У клиента не уточнён способ расчёта в B2B-справочнике');
-   const data={clientId:choice.clientId,objectId:choice.objectId,note:$('officeNote').value};
+   const data={clientId:choice.clientId,clientName:clientName(c),objectId:choice.objectId,note:$('officeNote').value,directoryVersion:API_VERSION};
    if(accountType(c)==='PIECE'){data.items=collectItems();}
    else {data.bags=num($('officeBags').value,'мешки',1,200,false);data.weight=num($('officeWeight').value,'вес',.1,1000,true);}
    if(choice.objectId)data.objectName=choice.objectName;
-   const op=await submitLocal('DIRECT',data);lastOfficeOpId=op.opId;
+   const op=editingOfficeOpId?await queueEdit(editingOfficeOpId,data):await submitLocal('DIRECT',data);
+   if(!op)throw Error('Запись уже могла быть отправлена. Изменения не сохранены. Обратитесь к руководителю.');
+   lastOfficeOpId=op.opId;
    const descr=accountType(c)==='PIECE'?data.items.reduce((a,i)=>a+i.qty,0)+' изд.':data.bags+' меш., '+data.weight+' кг';
    officeStatus('Сохранено на телефоне: '+choice.label+' — '+descr+'. Ожидает подтверждения сервера.');
-   resetOfficeForm();
+   resetOfficeForm();await renderQueue();
    if(navigator.onLine)syncQueue();
   }catch(err){message(errorText(err),true);}finally{savingOffice=false;updateOfficeSubmit();}
  });
@@ -421,19 +494,29 @@ async function init(){
  if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(e=>message('Не удалось включить офлайн-запуск: '+errorText(e),true));
  $('endpoint').value=config.endpoint||'';$('token').value=config.token||'';
  $('saveSetup').addEventListener('click',async()=>{
-  const old={...config};config={endpoint:$('endpoint').value.trim(),token:$('token').value.trim()};
-  if(!validSetup()){config=old;message('Неверный адрес /exec или короткий токен.',true);return;}
-  localStorage.setItem(STORE,JSON.stringify(config));
-  try{await refreshRemote();if(navigator.storage?.persist)await navigator.storage.persist();message('Подключено. Справочник загружен.');switchTab(hasRole('OFFICE')?'office':'pending');}
-  catch(e){config=old;localStorage.setItem(STORE,JSON.stringify(config));message('Не удалось проверить подключение: '+errorText(e),true);}
+  if(syncing||savingOffice||editingOfficeOpId||refreshInFlight||changingConfig){message('Дождитесь окончания текущей операции.',true);return;}
+  changingConfig=true;updateOfficeSubmit();clearTimeout(retryTimer);
+  const old={...config},oldRemote=remote,oldProbe=serverProbe;
+  try{const next={endpoint:$('endpoint').value.trim(),token:$('token').value.trim()};
+   if((next.endpoint!==old.endpoint||next.token!==old.token)&&(await queueAll()).length)throw Error('Сначала отправьте или разберите все записи очереди. Нельзя сменить владельца очереди.');
+   config=next;if(!validSetup())throw Error('Неверный адрес /exec или короткий токен.');
+   await refreshRemote();localStorage.setItem(STORE,JSON.stringify(config));if(navigator.storage?.persist)await navigator.storage.persist();
+   message('Подключено. Справочник загружен.');switchTab(hasRole('OFFICE')?'office':'pending');
+  }catch(e){config=old;remote=oldRemote;serverProbe=oldProbe;localStorage.setItem(CACHE,JSON.stringify(remote));renderIdentity();renderClientOptions();setAvailability();message('Не удалось сменить подключение: '+errorText(e),true);}
+  finally{changingConfig=false;updateOfficeSubmit();if(navigator.onLine)syncQueue();}
  });
  $('syncBtn').addEventListener('click',()=>syncQueue(true));$('refreshBtn').addEventListener('click',async()=>{try{await refreshRemote();message('Справочник и очередь обновлены.');}catch(e){message(errorText(e),true);}});
  $('refreshClientsBtn').addEventListener('click',async()=>{const btn=$('refreshClientsBtn');btn.disabled=true;try{await refreshRemote();message('Список клиентов обновлён: '+(remote.clients||[]).length+'.');}catch(e){message('Обновить клиентов не удалось: '+errorText(e),true);}finally{btn.disabled=false;}});
  $('recheck').addEventListener('click',async()=>{try{await refreshRemote();message('Соединение работает. Версия API: '+(remote.apiVersion??'не определена'));}catch(e){message(errorText(e),true);}});
- $('apiRetry').addEventListener('click',async()=>{const btn=$('apiRetry');btn.disabled=true;try{await refreshRemote();if(compatible()){message('Серверная версия 1.3 подтверждена. Приёмка доступна.');}else{message('Сервер вернул устаревшую версию API: '+(remote.apiVersion??'не определена')+'. Проверьте развёртывание Apps Script.',true);}}catch(e){message('Не удалось проверить сервер: '+errorText(e),true);}finally{btn.disabled=false;}});
+ $('apiRetry').addEventListener('click',async()=>{const btn=$('apiRetry');btn.disabled=true;try{await refreshRemote();if(compatible()){message('Сервер API 5 подтверждён. Приёмка доступна.');}else{message('Сервер вернул устаревшую версию API: '+(remote.apiVersion??'не определена')+'. Проверьте развёртывание Apps Script.',true);}}catch(e){message('Не удалось проверить сервер: '+errorText(e),true);}finally{btn.disabled=false;}});
  $('showSetup').addEventListener('click',()=>{$('setup').hidden=false;message('Перед заменой токена дождитесь нулевой очереди.',true);});
  document.querySelectorAll('.tabs button').forEach(b=>b.addEventListener('click',()=>switchTab(b.dataset.tab)));
  bindPicker();bindReport();
+ $('bagMinus').addEventListener('click',()=>$('officeBags').value=Math.max(1,Number($('officeBags').value||1)-1));
+ $('bagPlus').addEventListener('click',()=>$('officeBags').value=Math.min(200,Number($('officeBags').value||1)+1));
+ $('cancelEdit').addEventListener('click',()=>{resetOfficeForm();message('Исправление отменено. Исходная запись сохранена.');if(navigator.onLine)syncQueue();});
+ $('todayRefresh').addEventListener('click',async()=>{try{await refreshRemote();await renderQueue();}catch(e){message(errorText(e),true);}});
+ setInterval(()=>{if(!document.hidden){renderOfficeHistory();if(navigator.onLine&&Date.now()-lastDirectoryCheck>60000)refreshOnReturn();}},60000);
  window.addEventListener('online',()=>{renderNetwork();refreshOnReturn().finally(()=>syncQueue());});
  window.addEventListener('offline',()=>{renderNetwork();renderDirectoryStatus();});
  document.addEventListener('visibilitychange',()=>{if(!document.hidden){refreshOnReturn();if(navigator.onLine)syncQueue();}});

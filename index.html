@@ -8,11 +8,11 @@
   <meta name="description" content="Учёт B2B-поступлений белья на Лукачёва с офлайн-очередью">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="styles.css?v=1.3">
+  <link rel="stylesheet" href="styles.css?v=1.3.1">
   <title>B2B · Лукачёва</title>
 </head>
 <body>
-  <header class="top"><div class="brand"><strong>B2B · Лукачёва</strong><small>Приёмка B2B · Лукачёва, 6 · v1.3</small></div><div class="connect"><span id="network">Проверка…</span><small id="identity">Не настроено</small></div></header>
+  <header class="top"><div class="brand"><strong>B2B · Лукачёва</strong><small>Приёмка B2B · Лукачёва, 6 · v1.3.1</small></div><div class="connect"><span id="network">Проверка…</span><small id="identity">Не настроено</small></div></header>
   <div class="syncbar"><span id="queueCount">Очередь: 0</span><button type="button" id="syncBtn" class="outline">Отправить</button></div>
   <main>
     <div id="message" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
@@ -28,13 +28,14 @@
     </section>
     <nav id="nav" class="tabs" hidden>
       <button data-tab="office" type="button" class="active">Приёмка</button>
+      <button data-tab="today" type="button">Сегодня</button>
       <button data-tab="pending" type="button">Очередь</button>
       <button data-tab="settings" type="button">Настройки</button>
     </nav>
     <section id="office" class="panel view" hidden>
       <div class="headrow"><h1>Приёмка в офисе</h1><button type="button" class="outline small" id="refreshClientsBtn">Обновить список</button></div>
       <p id="clientDirectoryStatus" class="muted" role="status" aria-live="polite">Справочник: загрузка...</p>
-      <div id="apiCompatibility" class="notice warn" hidden><span id="apiCompatibilityText">Сервер не подтвердил совместимость с приложением 1.3.</span><button id="apiRetry" class="outline small" type="button" style="display:block;margin-top:10px">Проверить сервер</button></div>
+      <div id="apiCompatibility" class="notice warn" hidden><span id="apiCompatibilityText">Сервер не подтвердил совместимость с приложением 1.3.1.</span><button id="apiRetry" class="outline small" type="button" style="display:block;margin-top:10px">Проверить сервер</button></div>
       <form id="officeForm">
         <label for="officeClient">Клиент или объект</label>
         <div id="officePicker" class="client-picker">
@@ -45,7 +46,7 @@
           <p id="officeClientEmpty" class="client-empty" role="status" hidden>Совпадений нет</p>
         </div>
         <div id="officeWeightFields">
-          <label for="officeBags">Количество мешков</label><input id="officeBags" type="number" min="1" max="200" step="1" value="1" required>
+          <label for="officeBags">Количество мешков</label><div class="bag-stepper"><button type="button" class="outline" id="bagMinus" aria-label="Уменьшить количество мешков">−</button><input id="officeBags" type="number" min="1" max="200" step="1" value="1" inputmode="numeric" required><button type="button" class="outline" id="bagPlus" aria-label="Увеличить количество мешков">+</button></div>
           <label for="officeWeight">Общий вес, кг</label><input id="officeWeight" type="text" inputmode="decimal" placeholder="Например, 18,6" required>
         </div>
         <p id="officeUnknownMode" class="notice warn" hidden>Для этого клиента в основном реестре не указан способ расчёта. Уточните «За кг» или «Поштучно» в B2B-справочнике.</p>
@@ -54,11 +55,16 @@
           <div id="officeItems" class="items"></div>
           <p id="officeItemCount" class="muted"></p>
         </div>
-        <label for="officeNote">Комментарий (необязательно)</label><textarea id="officeNote" rows="2" maxlength="300" placeholder="Особенности приёмки"></textarea>
+        <details id="noteDetails"><summary>Добавить комментарий</summary><label for="officeNote" class="sr-only">Комментарий (необязательно)</label><textarea id="officeNote" rows="2" maxlength="300" placeholder="Особенности приёмки"></textarea></details>
         <button id="officeSubmit" class="primary" type="submit">Сохранить поступление</button>
+        <button id="cancelEdit" class="outline" hidden type="button">Отменить исправление</button>
       </form>
       <div id="lastOfficeStatus" class="last-status" role="status" aria-live="polite" hidden></div>
-      <h2>Последние поступления</h2><div id="officeHistory" class="records"></div>
+      </section>
+    <section id="today" class="panel view" hidden>
+      <div class="headrow"><h1>Поступления сегодня</h1><button id="todayRefresh" class="outline small" type="button">Обновить</button></div>
+      <p class="today-total" id="todaySummary"></p><p id="todayPending" class="muted"></p><p id="todayFresh" class="muted"></p>
+      <div id="officeHistory" class="records"></div>
       <details id="officeReport" class="office-report">
         <summary>Сводка по клиентам и объектам</summary>
         <form id="reportForm">
@@ -74,7 +80,7 @@
     </section>
     <section id="pending" class="panel view" hidden>
       <div class="headrow"><h1>Очередь телефона</h1><button class="outline small" id="refreshBtn" type="button">Обновить</button></div>
-      <p class="muted">Здесь находятся операции, ещё не подтверждённые Google Таблицей. При восстановлении связи нажмите «Отправить».</p>
+      <p class="muted">Здесь находятся операции, ещё не подтверждённые Google Таблицей. При восстановлении связи приложение повторит отправку, пока открыто. Можно нажать «Отправить» вручную. Неотправленные записи не удаляйте.</p>
       <div id="localQueue" class="records"></div>
     </section>
     <section id="settings" class="panel view" hidden>
@@ -86,6 +92,6 @@
     </section>
   </main>
   <footer id="footer">Первый запуск требует интернета. Затем приёмку можно выполнять офлайн.</footer>
-  <script src="app.js?v=1.3" defer></script>
+  <script src="app.js?v=1.3.1" defer></script>
 </body>
 </html>

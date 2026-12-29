@@ -107,13 +107,13 @@ function op(yearDay, properties = {}) {
 test('bootstrap retains legacy IDs; excludes Quick Resto, contract service and inactive clients', () => {
   const app = fixture();
   const result = app.get('bootstrap');
-  assert.equal(result.apiVersion, 4);
+  assert.equal(result.apiVersion, 5);
   assert.deepEqual(result.clients.map(c => c.id).sort(), ['C006', 'C009', 'M014']);
   const client = result.clients.find(c => c.id === 'C006');
-  assert.equal(client.shortName, 'Орешек');
+  assert.equal(client.shortName, 'СПА Орешек');
   assert.equal(client.name, 'СПА Орешек');
   assert.deepEqual(client.objects.map(o => o.id), ['OBJ-A', 'OBJ-B']);
-  assert.deepEqual(app.get('version'), { ok: true, apiVersion: 4 });
+  assert.deepEqual(app.get('version'), { ok: true, apiVersion: 5 });
 });
 
 test('separate receipts, idempotent retries, Samara dates, legacy rows and totals', () => {
@@ -167,7 +167,7 @@ test('objects are updated, while pending offline receipts can still reference an
   const app = fixture(), objects = app.master.get('Объекты');
   const pending = op('02', { objectId: 'OBJ-B' });
   objects[2][4] = false;
-  app.master.get('Клиенты')[1][6] = 'Орешек СПА';
+  app.master.get('Клиенты')[1][1] = 'Орешек СПА';
   let client = app.get('bootstrap').clients.find(c => c.id === 'C006');
   assert.equal(client.shortName, 'Орешек СПА');
   assert.deepEqual(client.objects.map(o => o.id), ['OBJ-A']);
@@ -189,4 +189,37 @@ test('reports honor existing roles and version is unavailable before the journal
   app.data.get('Поступления')[0].splice(24);
   assert.equal(app.get('version').ok, false);
   assert.equal(app.get('bootstrap').ok, false);
+});
+
+test('canonical name is always the primary name including multi-word and inactive historical customers', () => {
+  const app=fixture();
+  const receipt=op('02');
+  assert.deepEqual(app.post(receipt),['APPLIED']);
+  const old=app.data.get('Поступления')[1].slice();
+  const client=app.master.get('Клиенты')[1];
+  client[1]='На все руки';client[6]='СТАРЫЙ АЛИАС';
+  const view=app.get('bootstrap');
+  assert.equal(view.clients.find(c=>c.id==='C006').name,'На все руки');
+  assert.equal(view.records[0].client,'На все руки');
+  assert.equal(view.records[0].author,'Приёмка');
+  assert.equal(view.records[0].accountDate,'2026-01-03');
+  client[3]='Неактивный';
+  assert.equal(app.get('bootstrap').clients.some(c=>c.id==='C006'),false);
+  assert.equal(app.get('bootstrap').records[0].client,'На все руки');
+  assert.equal(app.get('summary',{from:'2026-01-01',to:'2026-01-04'}).clients[0].name,'На все руки');
+  assert.deepEqual(app.data.get('Поступления')[1],old);
+});
+test('new API receipts require an object for multi-address customers; legacy offline data remains compatible',()=>{
+  const app=fixture();
+  assert.deepEqual(app.post(op('02',{objectId:'',directoryVersion:5}),op('02',{objectId:'OBJ-A',directoryVersion:5}),op('02',{objectId:undefined})),['REJECTED','APPLIED','APPLIED']);
+});
+test('today history includes every receipt even when more than 120 and excludes pending rows',()=>{
+  const app=fixture(), records=app.data.get('Поступления');
+  const today=new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Samara'});
+  for(let i=0;i<140;i++)records.push(Array.from(app.cols,k=>({record_id:'receipt-'+i,client_id:'C006',client_name:'Старое',source:'DIRECT',status:'WEIGHED',
+  weight_kg:1,account_date:today,received_at:new Date().toISOString(),last_op_id:'op-'+i}[k]??'')));
+  app.data.get('Операции').push(['op-139','receipt-139','DIRECT','U1','','','','PENDING']);
+  const result=app.get('bootstrap');
+  assert.equal(result.records.length,139);
+  assert.equal(result.records.some(r=>r.id==='receipt-139'),false);
 });
