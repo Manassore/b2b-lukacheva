@@ -37,12 +37,12 @@ function fixture() {
   data.set('Клиенты', [['client_id', 'master_id'], ['C006', 'M006'], ['C009', 'M009']]);
   data.set('Сотрудники', [['user_id', 'name', 'role', 'token_hash', 'active'],
     ['U1', 'Приёмка', 'OFFICE', hash(token), true],
-    ['U2', 'Курьер', 'COURIER', hash(token + 'courier'), true]]);
+    ['U2', 'Курьер', 'COURIER', hash(token + 'courier'), true], ['U3','Владелец','OWNER',hash(token+'owner'),true]]);
   data.set('Поступления', [Array.from(cols)]);
   data.set('Операции', [['op_id', 'record_id', 'op_type', 'actor_id', 'device_at', 'server_at', 'payload_json', 'result', 'error']]);
   data.set('Номенклатура', [['service_code', 'name', 'unit', 'active'], ['S1', 'Фартук', 'шт', true]]);
   data.set('Тарифы', [['client_id', 'service_code', 'active', 'price_rub'], ['C009', 'S1', true, 100]]);
-  data.set('Позиции', [['line_id']]);
+  data.set('Позиции', [['line_id','record_id','op_id','client_id','service_code','service_name','quantity','unit','price_rub','amount_rub','account_date','created_at','price_status']]);
   master.set('Клиенты', [
     ['Код клиента', 'Клиент', 'Вид сотрудничества', 'Статус', 'Способ расчёта', 'Канал учёта поступлений', 'Краткое название'],
     ['M006', 'СПА Орешек', 'B2B', 'Активный', 'За кг', '', 'Орешек'],
@@ -67,7 +67,8 @@ function fixture() {
     assert.equal(sandbox.doPost({ parameter: { payload: JSON.stringify({ token, ops }) } }).ok, true);
     return get('status', { ids: ops.map(op => op.opId).join(',') }).ops.map(op => op.status);
   }
-  return { master, data, cols, get, post };
+  function postAs(auth,...ops){assert.equal(sandbox.doPost({parameter:{payload:JSON.stringify({token:auth,ops})}}).ok,true);return get('status',{ids:ops.map(o=>o.opId).join(',')},auth).ops.map(o=>o.status);}
+  return { master, data, cols, get, post, postAs };
 }
 
 function sheet(data) {
@@ -107,13 +108,13 @@ function op(yearDay, properties = {}) {
 test('bootstrap retains legacy IDs; excludes Quick Resto, contract service and inactive clients', () => {
   const app = fixture();
   const result = app.get('bootstrap');
-  assert.equal(result.apiVersion, 5);
+  assert.equal(result.apiVersion, 6);
   assert.deepEqual(result.clients.map(c => c.id).sort(), ['C006', 'C009', 'M014']);
   const client = result.clients.find(c => c.id === 'C006');
   assert.equal(client.shortName, 'СПА Орешек');
   assert.equal(client.name, 'СПА Орешек');
   assert.deepEqual(client.objects.map(o => o.id), ['OBJ-A', 'OBJ-B']);
-  assert.deepEqual(app.get('version'), { ok: true, apiVersion: 5 });
+  assert.deepEqual(app.get('version'), { ok: true, apiVersion: 6 });
 });
 
 test('separate receipts, idempotent retries, Samara dates, legacy rows and totals', () => {
@@ -222,4 +223,21 @@ test('today history includes every receipt even when more than 120 and excludes 
   const result=app.get('bootstrap');
   assert.equal(result.records.length,139);
   assert.equal(result.records.some(r=>r.id==='receipt-139'),false);
+});
+
+test('backdated receipt retains entry time, piece date and owner cancellation with reason',()=>{
+ const app=fixture();const receipt=op('08',{clientId:'C009',objectId:'OBJ-C',accountDate:'2026-01-02',items:[{code:'S1',qty:4}]});
+ assert.deepEqual(app.post(receipt),['APPLIED']);
+ const row=app.data.get('Поступления')[1];assert.equal(row[12],'2026-01-02');assert.equal(row[10],receipt.at.replace('Z','.000Z'));assert.equal(app.data.get('Позиции')[1][10],'2026-01-02');
+ const cancel={opId:crypto.randomUUID(),recordId:receipt.recordId,type:'VOID',at:receipt.at,data:{reason:'Wrong receipt',revision:1}};
+ assert.deepEqual(app.post({...cancel,opId:crypto.randomUUID()}),['REJECTED']);
+ assert.deepEqual(app.postAs(token+'owner',cancel,cancel),['APPLIED','APPLIED']);
+ assert.equal(app.data.get('Поступления')[1][8],'VOIDED');
+ assert.equal(app.data.get('Позиции')[1][12],'VOIDED');
+ assert.equal(app.get('summary',{from:'2026-01-02',to:'2026-01-02'}).clients.length,0);
+ assert.equal(JSON.parse(app.data.get('Операции').at(-1)[6]).before.status,'ACCEPTED_ITEMS');
+});
+test('invalid or future accounting date is rejected',()=>{
+ const app=fixture();
+ assert.deepEqual(app.post(op('08',{accountDate:'2026-02-30'}),op('08',{accountDate:'2099-01-01'})),['REJECTED','REJECTED']);
 });

@@ -23,7 +23,7 @@ class QuietServer(http.server.SimpleHTTPRequestHandler):
 
 def main():
     directory = {
-        'ok': True, 'apiVersion': 5, 'user': {'name': 'Приёмка', 'role': 'OFFICE'},
+        'ok': True, 'apiVersion': 6, 'user': {'name': 'Приёмка', 'role': 'OFFICE'},
         'serverTime': '2026-01-02T12:00:00Z', 'records': [],
         'clients': [
             {'id': 'C006', 'shortName': 'Орешек', 'name': 'Орешек', 'accountType': 'WEIGHT',
@@ -57,11 +57,11 @@ def main():
         if action == 'bootstrap':
             body = directory
         elif action == 'version':
-            if directory['apiVersion'] < 5:
+            if directory['apiVersion'] < 4:
                 old_api_checks.append(action)
                 body = {'ok': False, 'error': 'Неизвестное действие'}
             else:
-                body = {'ok': True, 'apiVersion': 5}
+                body = {'ok': True, 'apiVersion': 6}
         elif action == 'status':
             body = {'ok': True, 'ops': [
                 {'id': op_id, 'status': 'APPLIED' if op_id in submitted else 'NOT_FOUND'}
@@ -129,26 +129,26 @@ def main():
         page.evaluate('navigator.serviceWorker.ready')
         context.set_offline(True)
         page.locator('#officeSubmit').tap()
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 1')
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 1')
         expect(search).to_have_value('')
         assert not posts
-        page.locator('[data-tab="pending"]').click()
+        page.locator('#pending').scroll_into_view_if_needed()
         page.get_by_role('button', name='Исправить до отправки').click()
         expect(page.locator('#officeSubmit')).to_have_text('Сохранить исправление')
         page.locator('#officeWeight').fill('8,4')
         page.locator('#officeSubmit').tap()
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 1')
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 1')
         assert not posts
         page.reload()
         expect(search).to_be_visible()
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 1')
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 1')
         search.fill('кладская')
         expect(options.first).to_have_text('Владис')
         options.first.tap()
         pieces = page.get_by_role('spinbutton', name='Количество: Фартук')
         pieces.fill('3')
         page.locator('#officeSubmit').tap()
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 2')
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 2')
         assert not posts
 
         directory['apiVersion'] = 3
@@ -158,12 +158,12 @@ def main():
         expect(page.locator('#apiCompatibility')).to_be_visible()
         page.locator('#syncBtn').click()
         expect(page.locator('#message')).to_contain_text('Не отправлено')
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 2')
+        expect(page.locator('#queueCount')).to_have_text('Не отправлено: 2')
         assert old_api_checks and not posts
-        directory['apiVersion'] = 5
+        directory['apiVersion'] = 6
         directory['clients'][0]['objects'].pop(0)
         page.locator('#syncBtn').click()
-        expect(page.locator('#queueCount')).to_have_text('Очередь: 0')
+        expect(page.locator('#queueCount')).to_have_text('Все записи отправлены')
         assert [(o['data']['clientId'], o['data']['objectId']) for o in submitted.values()] == [
             ('C006', 'OBJ-A'), ('C009', 'OBJ-C')
         ]
@@ -171,7 +171,7 @@ def main():
         assert next(iter(submitted.values()))['data']['weight'] == 8.4
         assert list(submitted.values())[-1]['data']['items'] == [{'code': 'S1', 'qty': 3}]
 
-        page.locator('[data-tab="today"]').click()
+        page.locator('#today').scroll_into_view_if_needed()
         expect(page.locator('#todaySummary')).to_be_visible()
         page.locator('#officeReport summary').click()
         page.get_by_role('button', name='Показать сводку').click()

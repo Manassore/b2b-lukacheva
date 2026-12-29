@@ -41,3 +41,5 @@
 .tabs{grid-template-columns:repeat(4,minmax(0,1fr))}.tabs button{min-height:44px}
 .bag-stepper{display:grid;grid-template-columns:56px minmax(0,1fr) 56px;gap:8px;align-items:center}.bag-stepper input{text-align:center}.bag-stepper button{height:48px;font-size:25px;line-height:1;font-weight:700}
 #noteDetails{margin-top:16px}#noteDetails summary{cursor:pointer;color:var(--accent);font-weight:650;padding:7px 0}#noteDetails textarea{margin-top:8px}#cancelEdit{display:block;width:100%;margin-top:10px;min-height:44px}.today-total{background:#e8eff0;padding:12px;border-radius:9px;font-weight:650}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+
+.gear{background:transparent;color:white;border:1px solid #ffffff70;border-radius:8px;min-width:44px;min-height:44px;font-size:23px}.top .connect{margin-left:auto}.syncbar{font-size:13px}.syncbar button{font-size:12px}#settings{border:2px solid var(--accent)}#receiptDate,#historyDate{font-size:16px}
