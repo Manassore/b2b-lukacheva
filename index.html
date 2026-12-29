@@ -8,11 +8,11 @@
   <meta name="description" content="Учёт B2B-поступлений белья на Лукачёва с офлайн-очередью">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="styles.css?v=1.4.2">
+  <link rel="stylesheet" href="styles.css?v=1.4.3">
   <title>B2B · Лукачёва</title>
 </head>
 <body>
-  <header class="top"><div class="brand"><strong>B2B Приёмка</strong><small>Лукачёва, 6 · v1.4.2</small></div><div class="connect"><span id="network">Проверка…</span><small id="identity">Не настроено</small></div><button id="gear" type="button" class="gear" aria-label="Настройки" title="Настройки">⚙</button></header>
+  <header class="top"><div class="brand"><strong>B2B Приёмка</strong><small>Лукачёва, 6</small></div><div class="connect"><span id="network">Проверка…</span><small id="identity">Не настроено</small></div><button id="gear" type="button" class="gear" aria-label="Настройки" title="Настройки">⚙</button></header>
   <div class="syncbar"><span id="queueCount" role="status">Проверка отправки…</span><button type="button" id="syncBtn" class="outline" hidden>Повторить отправку</button></div>
   <main>
     <div id="message" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
@@ -27,12 +27,11 @@
       <p class="muted">Токен хранится только на этом устройстве. Не отправляйте его в чат и не публикуйте в GitHub.</p>
     </section>
     <section id="office" class="panel view" hidden>
-      <div class="headrow"><h1>Приёмка в офисе</h1><button type="button" class="outline small" id="refreshClientsBtn">Обновить список</button></div>
-      <p id="clientDirectoryStatus" class="muted" role="status" aria-live="polite">Справочник: загрузка...</p>
-      <div id="apiCompatibility" class="notice warn" hidden><span id="apiCompatibilityText">Сервер не подтвердил совместимость с приложением 1.4.2.</span><button id="apiRetry" class="outline small" type="button" style="display:block;margin-top:10px">Проверить сервер</button></div>
+      <div class="headrow"><h1>Приёмка</h1></div>
+      <div id="apiCompatibility" class="notice warn" hidden><span id="apiCompatibilityText">Сервер не подтвердил совместимость с приложением.</span><button id="apiRetry" class="outline small" type="button" style="display:block;margin-top:10px">Проверить сервер</button></div>
       <form id="officeForm">
         <label for="receiptDate">Дата поступления</label><input id="receiptDate" type="date" required>
-        <label for="officeClient">Клиент или объект</label>
+        <label for="officeClient">Клиент</label>
         <div id="officePicker" class="client-picker">
           <input id="officeClient" type="search" placeholder="Название или адрес" autocomplete="off"
             autocapitalize="off" spellcheck="false" role="combobox" aria-autocomplete="list"
@@ -80,6 +79,9 @@
     </section>
     <section id="settings" class="panel view" hidden>
       <div class="headrow"><h1>Настройки</h1><button id="closeSettings" class="outline small" type="button">Закрыть</button></div><p class="muted" id="settingsUser"></p>
+      <p class="muted">Версия приложения: 1.4.3</p>
+      <p id="clientDirectoryStatus" class="muted" role="status" aria-live="polite">Справочник: загрузка...</p>
+      <button type="button" class="outline" id="refreshClientsBtn">Обновить список клиентов</button>
       <p>Непереданные записи остаются в памяти этого телефона. Не очищайте данные браузера и не удаляйте приложение, пока очередь не станет нулевой.</p>
       <label class="sound-setting"><input type="checkbox" id="soundEnabled"> Звук подтверждённой отправки</label><button type="button" id="recheck" class="outline">Проверить подключение</button>
       <button type="button" id="showSetup" class="text-button">Изменить адрес или токен</button>
@@ -87,6 +89,6 @@
     </section>
   </main>
   <footer id="footer">Первый запуск требует интернета. Затем приёмку можно выполнять офлайн.</footer>
-  <script src="app.js?v=1.4.2" defer></script>
+  <script src="app.js?v=1.4.3" defer></script>
 </body>
 </html>
